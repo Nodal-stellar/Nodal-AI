@@ -311,7 +311,7 @@ export class MppSessionClient {
 
   constructor(signer: Signer = createAgentSigner()) {
     this.signer = signer;
-    this.network = caip2Network(config.STELLAR_NETWORK);
+    this.network = toCaip2(config.STELLAR_NETWORK);
     this.networkPassphrase = resolveNetworkPassphrase(config.STELLAR_NETWORK);
   }
 
