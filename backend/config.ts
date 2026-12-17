@@ -499,6 +499,42 @@ export const EnvSchema = z.object({
     .string()
     .transform((v) => v.toLowerCase() === 'true')
     .prefault('false'),
+
+  /**
+   * Per-category budgets (#1149): comma-separated 'category:limit[:window]',
+   * e.g. 'data-apis:20:1d,contractors:500:7d'. Window accepts ms or
+   * s/m/h/d/w suffixes and defaults to SPENDING_WINDOW_MS. Limits are in
+   * FIAT_CURRENCY when the spent asset has a FIAT_PRICES entry, otherwise in
+   * units of that asset.
+   */
+  SPENDING_CATEGORY_LIMITS: z
+    .string()
+    .regex(
+      /^\s*[^:,\s]+:\d+(\.\d{1,7})?(:\d+(ms|s|m|h|d|w)?)?\s*(,\s*[^:,\s]+:\d+(\.\d{1,7})?(:\d+(ms|s|m|h|d|w)?)?\s*)*$/,
+      "SPENDING_CATEGORY_LIMITS must look like 'data-apis:20:1d,contractors:500:7d'"
+    )
+    .optional(),
+  /**
+   * Service catalog categories for x402 routes (#1149): comma-separated
+   * 'host-or-url-prefix=category', e.g. 'api.weather.com=data-apis'.
+   */
+  SERVICE_CATALOG_CATEGORIES: z.string().optional(),
+  /**
+   * Multi-agent treasury envelopes (#1154): comma-separated
+   * 'agentId:limit[:window]', e.g. 'support:50:1d,research:200:7d'. Every
+   * agent draws on the one funded agent / policy account.
+   */
+  AGENT_ENVELOPES: z
+    .string()
+    .regex(
+      /^\s*[^:,\s]+:\d+(\.\d{1,7})?(:\d+(ms|s|m|h|d|w)?)?\s*(,\s*[^:,\s]+:\d+(\.\d{1,7})?(:\d+(ms|s|m|h|d|w)?)?\s*)*$/,
+      "AGENT_ENVELOPES must look like 'support:50:1d,research:200:7d'"
+    )
+    .optional(),
+  /** Optional fiat prices for exports and category limits: 'XLM:0.12,USDC:1' (#1148). */
+  FIAT_PRICES: z.string().optional(),
+  /** Currency FIAT_PRICES are quoted in. Defaults to USD. */
+  FIAT_CURRENCY: z.string().min(3).max(3).default('USD'),
   // Bearer token for the HTTP API (/status, /spending, /metrics, /approvals,
   // /admin/*). Falls back to WEBHOOK_SECRET when unset — deprecated.
   ADMIN_API_TOKEN: z.string().min(1).optional(),
@@ -871,6 +907,17 @@ export interface AgentConfig {
    * When false (default), unlisted assets are denied.
    */
   readonly SPENDING_LIMITS_ALLOW_UNKNOWN: boolean;
+
+  /** Raw per-category budgets, 'category:limit[:window]' (#1149). */
+  readonly SPENDING_CATEGORY_LIMITS?: string | undefined;
+  /** Raw service catalog, 'host-or-url-prefix=category' (#1149). */
+  readonly SERVICE_CATALOG_CATEGORIES?: string | undefined;
+  /** Raw treasury envelopes, 'agentId:limit[:window]' (#1154). */
+  readonly AGENT_ENVELOPES?: string | undefined;
+  /** Raw fiat prices, 'ASSET_CODE:price' (#1148). */
+  readonly FIAT_PRICES?: string | undefined;
+  /** ISO currency code of FIAT_PRICES. Defaults to USD. */
+  readonly FIAT_CURRENCY: string;
 
   /**
    * Maximum per-operation inclusion fee in stroops that estimateFee() will

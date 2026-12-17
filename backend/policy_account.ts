@@ -1,7 +1,8 @@
 import { Contract, rpc, scValToNative, TransactionBuilder } from '@stellar/stellar-sdk';
 import { config } from './config';
 import { loadAccount, resolveNetworkPassphrase, simulateSorobanTx } from './rpc_client';
-import { toStroops } from './utils/amount';
+import { stroopsToString, toStroops } from './utils/amount';
+import { agentEnvelopes } from './treasury';
 
 export interface OnChainPolicy {
   limit: string;
@@ -40,6 +41,22 @@ export async function getOnChainPolicy(): Promise<OnChainPolicy | null> {
   return nativePolicy(scValToNative(result.result.retval));
 }
 
+/**
+ * Multi-agent treasury (#1154): every agent envelope draws on the one policy
+ * account, so their combined limits must fit inside its on-chain limit —
+ * otherwise agents that each stay within their envelope could still be
+ * refused on-chain.
+ */
+export function validateTreasuryEnvelopes(policy: OnChainPolicy): void {
+  let total = 0n;
+  for (const envelope of agentEnvelopes().values()) total += envelope.limitStroops;
+  if (total > BigInt(policy.limit)) {
+    throw new Error(
+      `AGENT_ENVELOPES total ${stroopsToString(total)} exceeds on-chain policy limit ${policy.limit} stroops`
+    );
+  }
+}
+
 export async function validateOnChainPolicy(): Promise<void> {
   const policy = await getOnChainPolicy();
   if (!policy) return;
@@ -49,4 +66,5 @@ export async function validateOnChainPolicy(): Promise<void> {
       `AGENT_SPENDING_LIMIT ${config.AGENT_SPENDING_LIMIT} exceeds on-chain policy limit ${policy.limit} stroops`
     );
   }
+  validateTreasuryEnvelopes(policy);
 }
