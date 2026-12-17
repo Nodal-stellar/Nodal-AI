@@ -15,6 +15,7 @@ export default defineConfig({
   themeConfig: {
     nav: [
       { text: 'Guide', link: '/guide/introduction' },
+      { text: 'Cookbook', link: '/cookbook/' },
       { text: 'API Reference', link: '/guide/api-reference' },
       { text: 'Design', link: '/guide/design' }
     ],
@@ -68,6 +69,29 @@ export default defineConfig({
           text: 'Design',
           items: [
             { text: 'On-Chain Policy', link: '/guide/design' }
+          ]
+        }
+      ],
+      '/cookbook/': [
+        {
+          text: 'Cookbook',
+          items: [
+            { text: 'Overview', link: '/cookbook/' },
+            { text: 'Send XLM', link: '/cookbook/send-xlm' },
+            { text: 'Send USDC', link: '/cookbook/send-usdc' },
+            { text: 'Pay in USDC via a path payment', link: '/cookbook/pay-usdc-via-path-payment' },
+            { text: 'Pay many recipients at once', link: '/cookbook/batch-payout' },
+            { text: 'Retry a payment safely', link: '/cookbook/idempotent-payments' },
+            { text: 'Pay an x402 API', link: '/cookbook/pay-x402-api' },
+            { text: 'Paywall an Express route', link: '/cookbook/paywall-express-route' },
+            { text: 'Cap spending per asset', link: '/cookbook/cap-spending-per-asset' },
+            { text: 'Require approval above $50', link: '/cookbook/require-approval' },
+            { text: 'Handle failures by type', link: '/cookbook/handle-errors' },
+            { text: 'Fund a testnet account', link: '/cookbook/fund-testnet-account' },
+            { text: 'Add a trustline', link: '/cookbook/add-trustline' },
+            { text: 'Check a balance', link: '/cookbook/check-balance' },
+            { text: 'React to incoming payments', link: '/cookbook/listen-for-incoming-payments' },
+            { text: 'Track transactions with events', link: '/cookbook/track-transactions' }
           ]
         }
       ]
