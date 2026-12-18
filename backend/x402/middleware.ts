@@ -34,6 +34,7 @@
  * is the buyer-side helper that fetches and parses that document.
  */
 
+import { randomUUID } from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
 import type { IncomingMessage, ServerResponse } from 'http';
 import { z } from 'zod';
@@ -44,6 +45,7 @@ import { ExactStellarScheme } from '@x402/stellar/exact/server';
 import { config } from '../config';
 import { NetworkTimeoutError, ValidationError } from '../errors';
 import { toCaip2 } from '../network';
+import { saveX402Payment } from '../persistence';
 import { fromStroops, toStroops } from '../utils/amount';
 import { createLogger } from '../utils/logger';
 import { stellarPublicKeySchema } from '../utils/stellarSchemas';
@@ -238,7 +240,142 @@ export function nodalPaywall(
     'nodalPaywall middleware created'
   );
 
-  return paymentMiddlewareFromConfig(routes, facilitatorClient, schemes);
+  const innerMiddleware = paymentMiddlewareFromConfig(routes, facilitatorClient, schemes);
+  const assetCode = opts.asset ?? config.X402_ASSET_CODE;
+  const assetIssuer =
+    assetCode === 'XLM'
+      ? undefined
+      : assetCode === config.X402_ASSET_CODE
+        ? config.X402_ASSET_ISSUER
+        : undefined;
+  const amountStroops = toStroops(opts.price).toString();
+  const formattedAmount = fromStroops(BigInt(amountStroops));
+
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    const paymentHeader =
+      (req.headers['payment-signature'] as string | undefined) ??
+      (req.headers['payment'] as string | undefined) ??
+      (req.headers['x-payment'] as string | undefined);
+    const route = `${req.baseUrl || ''}${req.path || (req.url ?? '/').split('?')[0] || '/'}`;
+    const method = (req.method || 'GET').toUpperCase();
+
+    const extractPayerFromHeader = (): string => {
+      const explicit = req.headers['x-payer-address'] ?? req.headers['x-nodal-payer'];
+      if (typeof explicit === 'string' && explicit.trim()) return explicit.trim();
+      if (!paymentHeader) return 'unknown';
+      try {
+        const decoded = JSON.parse(Buffer.from(paymentHeader, 'base64').toString('utf8')) as Record<
+          string,
+          unknown
+        >;
+        const payload = (decoded.payload ?? decoded) as Record<string, unknown>;
+        const payer = payload.payer ?? payload.from ?? payload.source ?? decoded.payer;
+        if (typeof payer === 'string' && payer.trim()) return payer.trim();
+      } catch {
+        // non-base64 or opaque payment header
+      }
+      return 'unknown';
+    };
+
+    const extractTxHashFromResponse = (): string | undefined => {
+      const respHeader = res.getHeader('payment-response') ?? res.getHeader('x-payment-response');
+      if (typeof respHeader !== 'string' || !respHeader) return undefined;
+      try {
+        const decoded = JSON.parse(Buffer.from(respHeader, 'base64').toString('utf8')) as Record<
+          string,
+          unknown
+        >;
+        const tx = decoded.transaction ?? decoded.txHash ?? decoded.hash;
+        return typeof tx === 'string' && tx.trim() ? tx.trim() : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+
+    let reachedNext = false;
+    const wrappedNext: NextFunction = (err?: unknown) => {
+      reachedNext = !err;
+      if (reachedNext) {
+        try {
+          saveX402Payment({
+            id: `pay_${randomUUID()}`,
+            route,
+            method,
+            payer: extractPayerFromHeader(),
+            payTo,
+            amount: formattedAmount,
+            amountStroops,
+            assetCode,
+            ...(assetIssuer ? { assetIssuer } : {}),
+            network,
+            txHash: extractTxHashFromResponse(),
+            status: 'settled',
+            createdAt: new Date().toISOString(),
+          });
+        } catch (recordErr) {
+          log.warn(
+            { route, error: recordErr instanceof Error ? recordErr.message : String(recordErr) },
+            'Failed to persist settled x402 payment record'
+          );
+        }
+      }
+      next(err);
+    };
+
+    try {
+      await innerMiddleware(req, res, wrappedNext);
+
+      // If the request carried a payment proof but did not reach the handler,
+      // record it as a failed payment attempt for seller analytics (#1153).
+      if (paymentHeader && !reachedNext) {
+        try {
+          saveX402Payment({
+            id: `pay_${randomUUID()}`,
+            route,
+            method,
+            payer: extractPayerFromHeader(),
+            payTo,
+            amount: formattedAmount,
+            amountStroops,
+            assetCode,
+            ...(assetIssuer ? { assetIssuer } : {}),
+            network,
+            status: 'failed',
+            error: `Payment verification/settlement rejected (HTTP ${res.statusCode || 402})`,
+            createdAt: new Date().toISOString(),
+          });
+        } catch (recordErr) {
+          log.warn(
+            { route, error: recordErr instanceof Error ? recordErr.message : String(recordErr) },
+            'Failed to persist failed x402 payment record'
+          );
+        }
+      }
+    } catch (err) {
+      if (paymentHeader && !reachedNext) {
+        try {
+          saveX402Payment({
+            id: `pay_${randomUUID()}`,
+            route,
+            method,
+            payer: extractPayerFromHeader(),
+            payTo,
+            amount: formattedAmount,
+            amountStroops,
+            assetCode,
+            ...(assetIssuer ? { assetIssuer } : {}),
+            network,
+            status: 'failed',
+            error: err instanceof Error ? err.message : String(err),
+            createdAt: new Date().toISOString(),
+          });
+        } catch {
+          // ignore analytics persistence errors during middleware error path
+        }
+      }
+      throw err;
+    }
+  };
 }
 
 // ─── OpenAPI discovery document (Issue #781) ──────────────────────────────────

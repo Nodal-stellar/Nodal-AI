@@ -57,6 +57,8 @@ import { pauseAgent, resumeAgent, isPaused } from './kill_switch';
 import { assetKey as makeAssetKey } from './spending_tracker';
 import { stroopsToString } from './utils/amount';
 import { getOnChainPolicy } from './policy_account';
+import { getSellerAnalytics, sellerAnalyticsToCsv } from './x402/analytics';
+import { refund as refundX402Payment } from './x402/refund';
 
 const log = createLogger('health-server');
 
@@ -477,6 +479,91 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
       resumeAgent('Resumed via HTTP API');
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ paused: false }));
+      return;
+    }
+
+    // ── GET /seller/analytics (#1153) ──────────────────────────────────────
+    if (req.method === 'GET' && isPath(req, '/seller/analytics')) {
+      if (!isAuthenticated(req)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      const parsedUrl = new URL(req.url ?? '/seller/analytics', 'http://localhost');
+      const since = parsedUrl.searchParams.get('since') ?? undefined;
+      const until = parsedUrl.searchParams.get('until') ?? undefined;
+      const rawBucket = parsedUrl.searchParams.get('bucket');
+      const bucket: 'day' | 'hour' = rawBucket === 'hour' ? 'hour' : 'day';
+      const report = getSellerAnalytics({ since, until, bucket });
+      const body = JSON.stringify(report);
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body),
+      });
+      res.end(body);
+      return;
+    }
+
+    // ── GET /seller/analytics/csv (#1153) ──────────────────────────────────
+    if (req.method === 'GET' && isPath(req, '/seller/analytics/csv')) {
+      if (!isAuthenticated(req)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      const parsedUrl = new URL(req.url ?? '/seller/analytics/csv', 'http://localhost');
+      const since = parsedUrl.searchParams.get('since') ?? undefined;
+      const until = parsedUrl.searchParams.get('until') ?? undefined;
+      const csv = sellerAnalyticsToCsv({ since, until });
+      res.writeHead(200, {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="seller-analytics.csv"',
+        'Content-Length': Buffer.byteLength(csv),
+      });
+      res.end(csv);
+      return;
+    }
+
+    // ── POST /seller/refunds (#1152) ───────────────────────────────────────
+    if (req.method === 'POST' && isPath(req, '/seller/refunds')) {
+      if (!isStrictlyAuthenticated(req)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      let rawBody = '';
+      req.on('data', (chunk: Buffer | string) => {
+        rawBody += chunk.toString();
+      });
+      req.on('end', () => {
+        void (async () => {
+          try {
+            const parsed = JSON.parse(rawBody || '{}') as {
+              paymentId?: string;
+              amount?: string;
+              reason?: string;
+            };
+            const result = await refundX402Payment(parsed.paymentId ?? '', parsed.amount, {
+              reason: parsed.reason,
+            });
+            const body = JSON.stringify({ refund: result });
+            res.writeHead(200, {
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(body),
+            });
+            res.end(body);
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            const isValidation = err instanceof Error && err.name === 'ValidationError';
+            const payload = JSON.stringify({ error: message });
+            res.writeHead(isValidation ? 400 : 500, {
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(payload),
+            });
+            res.end(payload);
+          }
+        })();
+      });
       return;
     }
 

@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import axios from 'axios';
+import { SellerAnalytics } from './SellerAnalytics';
 import './App.css';
 
 interface SpendingStatus {
@@ -52,6 +53,7 @@ function App() {
   const [connectionStatus, setConnectionStatus] = useState<'disconnected' | 'connecting' | 'connected'>(
     isAuthenticated ? 'connecting' : 'disconnected'
   );
+  const [activeTab, setActiveTab] = useState<'overview' | 'analytics'>('overview');
   const [error, setError] = useState<string | null>(null);
 
   // Persist settings. apiUrl isn't sensitive, so it always goes to
@@ -295,6 +297,24 @@ function App() {
 
       {error && <div className="error">{error}</div>}
 
+      <nav className="dashboard-tabs" aria-label="Dashboard sections">
+        <button
+          className={`tab-btn ${activeTab === 'overview' ? 'active' : ''}`}
+          onClick={() => setActiveTab('overview')}
+        >
+          Overview
+        </button>
+        <button
+          className={`tab-btn ${activeTab === 'analytics' ? 'active' : ''}`}
+          onClick={() => setActiveTab('analytics')}
+        >
+          Seller Analytics
+        </button>
+      </nav>
+
+      {activeTab === 'analytics' ? (
+        <SellerAnalytics apiUrl={apiUrl} apiToken={apiToken} />
+      ) : (
       <div className="dashboard-grid">
         {/* Spending Gauge */}
         <div className="card">
@@ -395,6 +415,7 @@ function App() {
           )}
         </div>
       </div>
+      )}
     </div>
   );
 }
