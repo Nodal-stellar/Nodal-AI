@@ -44,7 +44,14 @@ const log = createLogger("health-server");
 import * as http from 'http';
 import { createHash, randomUUID, timingSafeEqual } from 'crypto';
 import { config, getAdminApiToken } from './config';
-import { getResults, type PendingApproval } from './persistence';
+import {
+  getResults,
+  getReceipt,
+  listReceipts,
+  getSpendingExportRows,
+  formatSpendingCsv,
+  type PendingApproval,
+} from './persistence';
 import { horizonServer, sorobanServer } from './rpc_client';
 import { db } from './db/client';
 import { handleError } from './middleware/error_handler';
@@ -53,10 +60,11 @@ import { spendingTracker, type PayFiAgent } from './agent';
 import { amountToNumber } from './utils/amount';
 import { llmUsage } from './ai/llm';
 import { metricsRegistry, renderMetrics, spendingWindowTotal } from './metrics';
-import { pauseAgent, resumeAgent, isPaused } from './kill_switch';
+import { pauseAgent, resumeAgent, isPaused, pauseSubAgent, resumeSubAgent } from './kill_switch';
 import { assetKey as makeAssetKey } from './spending_tracker';
 import { stroopsToString } from './utils/amount';
-import { getOnChainPolicy } from './policy_account';
+import { getOnChainPolicy, getTreasury } from './policy_account';
+import { renderReceiptPdf } from './receipts';
 
 const log = createLogger('health-server');
 
@@ -278,6 +286,9 @@ const ADMIN_PAUSE_PATH = '/admin/pause';
 const ADMIN_RESUME_PATH = '/admin/resume';
 // Issue #908 — plan CRUD + confirm/cancel
 const PLANS_PATH = '/plans';
+const RECEIPTS_PATH = '/receipts';
+const EXPORTS_SPENDING_CSV_PATH = '/exports/spending.csv';
+const TREASURY_AGENTS_PATH = '/treasury/agents';
 
 /**
  * True when `req.url`'s pathname (query string stripped) equals `path`.
@@ -344,6 +355,7 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
         windowMs: config.SPENDING_WINDOW_MS,
         percentUsed: limit > 0 ? (total / limit) * 100 : 0,
         usage: buildSpendingUsage(),
+        categories: spendingTracker.categoryBreakdown(),
       });
 
       res.writeHead(200, {
@@ -478,6 +490,144 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ paused: false }));
       return;
+    }
+
+    // ── GET /exports/spending.csv (#1148) ──────────────────────────────────
+    if (req.method === 'GET' && isPath(req, EXPORTS_SPENDING_CSV_PATH)) {
+      if (!isAuthenticated(req)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      const parsedUrl = new URL(
+        req.url ?? EXPORTS_SPENDING_CSV_PATH,
+        `http://${req.headers.host ?? 'localhost'}`
+      );
+      const from = parsedUrl.searchParams.get('from') ?? undefined;
+      const to = parsedUrl.searchParams.get('to') ?? undefined;
+      const category = parsedUrl.searchParams.get('category') ?? undefined;
+      const agentId = parsedUrl.searchParams.get('agentId') ?? undefined;
+      if ((from && Number.isNaN(Date.parse(from))) || (to && Number.isNaN(Date.parse(to)))) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid from/to date parameter' }));
+        return;
+      }
+      try {
+        const rows = getSpendingExportRows({ from, to, category, agentId });
+        const csv = formatSpendingCsv(rows);
+        res.writeHead(200, {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="spending.csv"',
+          'Content-Length': Buffer.byteLength(csv, 'utf8'),
+        });
+        res.end(csv);
+      } catch (err) {
+        log.error({ msg: 'Failed to export spending CSV', err: String(err) });
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Failed to export spending CSV' }));
+      }
+      return;
+    }
+
+    // ── GET /receipts (#1147) ──────────────────────────────────────────────
+    if (req.method === 'GET' && isPath(req, RECEIPTS_PATH)) {
+      if (!isAuthenticated(req)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      const parsedUrl = new URL(req.url ?? RECEIPTS_PATH, `http://${req.headers.host ?? 'localhost'}`);
+      const limit = Math.min(parseNonNegativeInt(parsedUrl.searchParams.get('limit'), 50), 200);
+      const offset = parseNonNegativeInt(parsedUrl.searchParams.get('offset'), 0);
+      const body = JSON.stringify({ receipts: listReceipts(limit, offset) });
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body),
+      });
+      res.end(body);
+      return;
+    }
+
+    // ── GET /receipts/:id(.pdf|.json) (#1147) ──────────────────────────────
+    if (req.method === 'GET' && req.url?.startsWith(`${RECEIPTS_PATH}/`)) {
+      if (!isAuthenticated(req)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      const pathname = req.url.split('?')[0] ?? '';
+      const rawId = decodeURIComponent(pathname.slice(RECEIPTS_PATH.length + 1));
+      const isPdf = rawId.endsWith('.pdf');
+      const id = rawId.replace(/\.(pdf|json)$/, '');
+      const signed = getReceipt(id);
+      if (!signed) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Receipt not found' }));
+        return;
+      }
+      if (isPdf) {
+        const pdf = renderReceiptPdf(signed);
+        res.writeHead(200, {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': `attachment; filename="receipt-${id.replace(/[^A-Za-z0-9_.-]/g, '_')}.pdf"`,
+          'Content-Length': pdf.byteLength,
+        });
+        res.end(pdf);
+      } else {
+        const body = JSON.stringify(signed, null, 2);
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(body),
+        });
+        res.end(body);
+      }
+      return;
+    }
+
+    // ── GET /treasury/agents (#1154) ───────────────────────────────────────
+    if (req.method === 'GET' && isPath(req, TREASURY_AGENTS_PATH)) {
+      if (!isAuthenticated(req)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      const treasury = agent?.treasury ?? getTreasury();
+      const body = JSON.stringify(
+        treasury
+          ? treasury.getDashboard()
+          : { treasuryAccount: config.AGENT_POLICY_ACCOUNT ?? config.AGENT_PUBLIC_KEY, agents: [] }
+      );
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body),
+      });
+      res.end(body);
+      return;
+    }
+
+    // ── POST /treasury/agents/:id/(pause|resume) (#1154) ───────────────────
+    if (req.method === 'POST' && req.url?.startsWith(`${TREASURY_AGENTS_PATH}/`)) {
+      if (!isStrictlyAuthenticated(req)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      const pathname = req.url.split('?')[0] ?? '';
+      const match = /^\/treasury\/agents\/([^/]+)\/(pause|resume)$/.exec(pathname);
+      if (match) {
+        const targetAgentId = decodeURIComponent(match[1]!);
+        const action = match[2]!;
+        if (action === 'pause') {
+          pauseSubAgent(targetAgentId, 'Paused via HTTP API');
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ agentId: targetAgentId, paused: true }));
+        } else {
+          resumeSubAgent(targetAgentId, 'Resumed via HTTP API');
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ agentId: targetAgentId, paused: false }));
+        }
+        return;
+      }
     }
 
     // ── GET /approvals ─────────────────────────────────────────────────────
@@ -785,6 +935,7 @@ function spendingSnapshot(): Record<string, unknown> {
     ...status,
     limit,
     percentUsed: status.total > 0 ? (status.total / limit) * 100 : 0,
+    categories: spendingTracker.categoryBreakdown(),
   };
 }
 

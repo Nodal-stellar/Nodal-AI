@@ -326,21 +326,23 @@ export class PostgresStorage implements Storage {
     record: TrackedSpendingRecord & { assetKey: string }
   ): Promise<void> {
     await this.pool.query(
-      `INSERT INTO spending_records (amount, "timestamp", reservation_id, asset_key, stroops)
-       VALUES ($1, $2, $3, $4, $5)`,
+      `INSERT INTO spending_records (amount, "timestamp", reservation_id, asset_key, stroops, category, agent_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
       [
         Number(record.stroops) / 10_000_000,
         record.timestamp,
         record.id,
         record.assetKey,
         record.stroops.toString(),
+        record.category ?? null,
+        record.agentId ?? null,
       ]
     );
   }
 
   async getSpendingRecordsSince(sinceMs: number): Promise<TrackedSpendingRecord[]> {
     const { rows } = await this.pool.query(
-      `SELECT id, amount, "timestamp", reservation_id, asset_key, stroops
+      `SELECT id, amount, "timestamp", reservation_id, asset_key, stroops, category, agent_id
        FROM spending_records
        WHERE "timestamp" >= $1
        ORDER BY "timestamp" ASC`,
@@ -353,6 +355,8 @@ export class PostgresStorage implements Storage {
       stroops:
         r.stroops !== null ? BigInt(r.stroops) : BigInt(Math.round(Number(r.amount) * 10_000_000)),
       timestamp: Number(r.timestamp),
+      ...(r.category != null ? { category: String(r.category) } : {}),
+      ...(r.agent_id != null ? { agentId: String(r.agent_id) } : {}),
     }));
   }
 
