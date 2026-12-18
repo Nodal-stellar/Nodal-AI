@@ -12,6 +12,7 @@ import { createLogger } from './utils/logger';
 import { getStorage } from './db/storage';
 import { alertTriggerFailed } from './alerts';
 import { triggerFiresTotal } from './metrics';
+import { matchIncomingPaymentRequests } from './tools/PaymentRequestTool';
 
 const log = createLogger('triggers');
 
@@ -47,6 +48,7 @@ const VALID_TRIGGER_TASK_TYPES: ReadonlySet<TaskType> = new Set<TaskType>([
   'network_status',
   'offer_book',
   'soroban_storage',
+  'payment_request',
 ]);
 
 /**
@@ -262,6 +264,22 @@ export class TriggerManager {
         from: challenge.payTo, // Incoming payment
         amount: challenge.amount,
       };
+
+      // Automatically mark any matching SEP-7 payment requests as paid (#1150)
+      try {
+        const raw = rawPayment as Record<string, unknown> | undefined;
+        matchIncomingPaymentRequests({
+          destination: (raw?.to as string) ?? config.AGENT_PUBLIC_KEY,
+          from: (raw?.from as string) ?? payment.from,
+          amount: payment.amount,
+          assetCode: payment.assetCode,
+          assetIssuer: payment.assetIssuer,
+          memo: typeof raw?.memo === 'string' ? raw.memo : undefined,
+          txHash: typeof raw?.transaction_hash === 'string' ? raw.transaction_hash : undefined,
+        });
+      } catch (err) {
+        log.warn({ error: err instanceof Error ? err.message : String(err) }, 'Failed to reconcile SEP-7 payment requests');
+      }
 
       // Generate event ID from on-chain payment data (tx hash + op index)
       const eventId = generatePaymentEventId(rawPayment);

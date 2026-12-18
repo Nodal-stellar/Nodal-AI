@@ -530,3 +530,297 @@ export function getPlanAuditLog(planId: string): PlanAuditRow[] {
     )
     .all(planId) as PlanAuditRow[];
 }
+
+// ─── x402 seller payments & refunds (#1152, #1153) ────────────────────────────
+
+export type X402PaymentStatus = 'settled' | 'failed';
+
+export interface X402PaymentRecord {
+  id: string;
+  route: string;
+  method: string;
+  payer: string;
+  payTo: string;
+  amount: string;
+  amountStroops: string;
+  assetCode: string;
+  assetIssuer?: string;
+  network: string;
+  txHash?: string;
+  status: X402PaymentStatus;
+  error?: string;
+  createdAt: string;
+}
+
+export interface X402RefundRecord {
+  id: string;
+  paymentId: string;
+  payer: string;
+  amount: string;
+  amountStroops: string;
+  assetCode: string;
+  assetIssuer?: string;
+  txHash: string;
+  ledger?: number;
+  reason?: string;
+  createdAt: string;
+}
+
+function ensureX402SellerTables(): Database.Database {
+  const db = sqlite.getDb();
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS x402_payments (
+      id TEXT PRIMARY KEY,
+      route TEXT NOT NULL,
+      method TEXT NOT NULL,
+      payer TEXT NOT NULL,
+      payTo TEXT NOT NULL,
+      amount TEXT NOT NULL,
+      amountStroops TEXT NOT NULL,
+      assetCode TEXT NOT NULL,
+      assetIssuer TEXT,
+      network TEXT NOT NULL,
+      txHash TEXT,
+      status TEXT NOT NULL,
+      error TEXT,
+      createdAt TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_x402_payments_created
+      ON x402_payments (createdAt);
+    CREATE INDEX IF NOT EXISTS idx_x402_payments_route
+      ON x402_payments (route);
+    CREATE INDEX IF NOT EXISTS idx_x402_payments_payer
+      ON x402_payments (payer);
+
+    CREATE TABLE IF NOT EXISTS x402_refunds (
+      id TEXT PRIMARY KEY,
+      paymentId TEXT NOT NULL,
+      payer TEXT NOT NULL,
+      amount TEXT NOT NULL,
+      amountStroops TEXT NOT NULL,
+      assetCode TEXT NOT NULL,
+      assetIssuer TEXT,
+      txHash TEXT NOT NULL,
+      ledger INTEGER,
+      reason TEXT,
+      createdAt TEXT NOT NULL,
+      FOREIGN KEY (paymentId) REFERENCES x402_payments(id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_x402_refunds_payment
+      ON x402_refunds (paymentId);
+    CREATE INDEX IF NOT EXISTS idx_x402_refunds_created
+      ON x402_refunds (createdAt);
+  `);
+  return db;
+}
+
+export function saveX402Payment(record: X402PaymentRecord): void {
+  const db = ensureX402SellerTables();
+  db.prepare(
+    `INSERT INTO x402_payments
+      (id, route, method, payer, payTo, amount, amountStroops, assetCode, assetIssuer, network, txHash, status, error, createdAt)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    record.id,
+    record.route,
+    record.method.toUpperCase(),
+    record.payer,
+    record.payTo,
+    record.amount,
+    record.amountStroops,
+    record.assetCode,
+    record.assetIssuer ?? null,
+    record.network,
+    record.txHash ?? null,
+    record.status,
+    record.error ?? null,
+    record.createdAt
+  );
+}
+
+export function getX402Payment(id: string): X402PaymentRecord | undefined {
+  const db = ensureX402SellerTables();
+  const row = db
+    .prepare(
+      `SELECT id, route, method, payer, payTo, amount, amountStroops, assetCode, assetIssuer, network, txHash, status, error, createdAt
+       FROM x402_payments WHERE id = ?`
+    )
+    .get(id) as
+    | (Omit<X402PaymentRecord, 'assetIssuer' | 'txHash' | 'error'> & {
+        assetIssuer: string | null;
+        txHash: string | null;
+        error: string | null;
+      })
+    | undefined;
+
+  if (!row) return undefined;
+  return {
+    id: row.id,
+    route: row.route,
+    method: row.method,
+    payer: row.payer,
+    payTo: row.payTo,
+    amount: row.amount,
+    amountStroops: row.amountStroops,
+    assetCode: row.assetCode,
+    ...(row.assetIssuer ? { assetIssuer: row.assetIssuer } : {}),
+    network: row.network,
+    ...(row.txHash ? { txHash: row.txHash } : {}),
+    status: row.status,
+    ...(row.error ? { error: row.error } : {}),
+    createdAt: row.createdAt,
+  };
+}
+
+export interface ListX402PaymentsFilter {
+  since?: string;
+  until?: string;
+  route?: string;
+  payer?: string;
+  status?: X402PaymentStatus;
+}
+
+export function listX402Payments(filter: ListX402PaymentsFilter = {}): X402PaymentRecord[] {
+  const db = ensureX402SellerTables();
+  const conditions: string[] = [];
+  const params: unknown[] = [];
+
+  if (filter.since) {
+    conditions.push('createdAt >= ?');
+    params.push(filter.since);
+  }
+  if (filter.until) {
+    conditions.push('createdAt <= ?');
+    params.push(filter.until);
+  }
+  if (filter.route) {
+    conditions.push('route = ?');
+    params.push(filter.route);
+  }
+  if (filter.payer) {
+    conditions.push('payer = ?');
+    params.push(filter.payer);
+  }
+  if (filter.status) {
+    conditions.push('status = ?');
+    params.push(filter.status);
+  }
+
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const rows = db
+    .prepare(
+      `SELECT id, route, method, payer, payTo, amount, amountStroops, assetCode, assetIssuer, network, txHash, status, error, createdAt
+       FROM x402_payments ${where}
+       ORDER BY createdAt DESC`
+    )
+    .all(...params) as Array<
+    Omit<X402PaymentRecord, 'assetIssuer' | 'txHash' | 'error'> & {
+      assetIssuer: string | null;
+      txHash: string | null;
+      error: string | null;
+    }
+  >;
+
+  return rows.map((row) => ({
+    id: row.id,
+    route: row.route,
+    method: row.method,
+    payer: row.payer,
+    payTo: row.payTo,
+    amount: row.amount,
+    amountStroops: row.amountStroops,
+    assetCode: row.assetCode,
+    ...(row.assetIssuer ? { assetIssuer: row.assetIssuer } : {}),
+    network: row.network,
+    ...(row.txHash ? { txHash: row.txHash } : {}),
+    status: row.status,
+    ...(row.error ? { error: row.error } : {}),
+    createdAt: row.createdAt,
+  }));
+}
+
+export function saveX402Refund(record: X402RefundRecord): void {
+  const db = ensureX402SellerTables();
+  db.prepare(
+    `INSERT INTO x402_refunds
+      (id, paymentId, payer, amount, amountStroops, assetCode, assetIssuer, txHash, ledger, reason, createdAt)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    record.id,
+    record.paymentId,
+    record.payer,
+    record.amount,
+    record.amountStroops,
+    record.assetCode,
+    record.assetIssuer ?? null,
+    record.txHash,
+    record.ledger ?? null,
+    record.reason ?? null,
+    record.createdAt
+  );
+}
+
+export function getX402RefundsForPayment(paymentId: string): X402RefundRecord[] {
+  return listX402Refunds({ paymentId });
+}
+
+export interface ListX402RefundsFilter {
+  since?: string;
+  until?: string;
+  paymentId?: string;
+}
+
+export function listX402Refunds(filter: ListX402RefundsFilter = {}): X402RefundRecord[] {
+  const db = ensureX402SellerTables();
+  const conditions: string[] = [];
+  const params: unknown[] = [];
+
+  if (filter.since) {
+    conditions.push('createdAt >= ?');
+    params.push(filter.since);
+  }
+  if (filter.until) {
+    conditions.push('createdAt <= ?');
+    params.push(filter.until);
+  }
+  if (filter.paymentId) {
+    conditions.push('paymentId = ?');
+    params.push(filter.paymentId);
+  }
+
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const rows = db
+    .prepare(
+      `SELECT id, paymentId, payer, amount, amountStroops, assetCode, assetIssuer, txHash, ledger, reason, createdAt
+       FROM x402_refunds ${where}
+       ORDER BY createdAt DESC`
+    )
+    .all(...params) as Array<
+    Omit<X402RefundRecord, 'assetIssuer' | 'ledger' | 'reason'> & {
+      assetIssuer: string | null;
+      ledger: number | null;
+      reason: string | null;
+    }
+  >;
+
+  return rows.map((row) => ({
+    id: row.id,
+    paymentId: row.paymentId,
+    payer: row.payer,
+    amount: row.amount,
+    amountStroops: row.amountStroops,
+    assetCode: row.assetCode,
+    ...(row.assetIssuer ? { assetIssuer: row.assetIssuer } : {}),
+    txHash: row.txHash,
+    ...(row.ledger !== null ? { ledger: row.ledger } : {}),
+    ...(row.reason ? { reason: row.reason } : {}),
+    createdAt: row.createdAt,
+  }));
+}
+
+export function getTotalRefundedStroops(paymentId: string): bigint {
+  const refunds = getX402RefundsForPayment(paymentId);
+  return refunds.reduce((sum, r) => sum + BigInt(r.amountStroops), 0n);
+}

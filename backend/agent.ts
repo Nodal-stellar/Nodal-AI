@@ -486,7 +486,8 @@ export type BuiltinTaskType =
   | 'network_status'
   | 'offer_book'
   | 'soroban_storage'
-  | 'claimable_balance';
+  | 'claimable_balance'
+  | 'payment_request';
 
 /**
  * Any task type `run()` accepts: a built-in one, or the name of a tool added
@@ -610,6 +611,18 @@ export type TaskPayloadMap = {
   soroban_storage: { contractId: string; key: string };
   transaction_build: { operations: unknown[]; fee?: string };
   claimable_balance: ClaimableBalanceInput;
+  payment_request: {
+    destination?: string;
+    amount?: string;
+    assetCode?: string;
+    assetIssuer?: string;
+    memo?: string;
+    memoType?: 'MEMO_TEXT' | 'MEMO_ID' | 'MEMO_HASH' | 'MEMO_RETURN';
+    callback?: string;
+    msg?: string;
+    networkPassphrase?: string;
+    expiresInSec?: number;
+  };
 };
 
 /**
@@ -660,6 +673,20 @@ export type TaskResultMap = {
   soroban_storage: { value: unknown };
   transaction_build: { envelopeXdr: string };
   claimable_balance: { txHash: string; ledger: number };
+  payment_request: {
+    id: string;
+    uri: string;
+    destination: string;
+    amount?: string;
+    assetCode: string;
+    assetIssuer?: string;
+    memo: string;
+    memoType: string;
+    callback?: string;
+    status: 'pending' | 'paid' | 'expired';
+    qrSvg: string;
+    qrPngDataUrl: string;
+  };
 };
 
 export interface AgentResultData {

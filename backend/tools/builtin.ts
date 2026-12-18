@@ -43,6 +43,7 @@ import { NetworkStatusTool } from './NetworkStatusTool';
 import { OfferBookTool, OfferBookInputSchema } from './OfferBookTool';
 import { SorobanStorageTool, SorobanStorageInputSchema } from './SorobanStorageTool';
 import { ClaimableBalanceTool, ClaimableBalanceInputSchema } from './ClaimableBalanceTool';
+import { PaymentRequestTool, PaymentRequestInputSchema } from './PaymentRequestTool';
 
 /** Identity helper that lets TypeScript infer `I` from `inputSchema` per entry. */
 function defineTool<I, O>(tool: AgentTool<I, O>): AgentTool<I, O> {
@@ -88,6 +89,7 @@ export function createBuiltinTools(signer: Signer = createAgentSigner()): AgentT
   const offerBookTool = new OfferBookTool();
   const sorobanStorageTool = new SorobanStorageTool();
   const claimableBalanceTool = new ClaimableBalanceTool(signer);
+  const paymentRequestTool = new PaymentRequestTool();
 
   return [
     defineTool({
@@ -356,6 +358,15 @@ export function createBuiltinTools(signer: Signer = createAgentSigner()): AgentT
         }
         return claimableBalanceTool.execute(input);
       },
+    }),
+    defineTool({
+      name: 'payment_request',
+      description:
+        'Generate a SEP-7 web+stellar:pay URI and SVG/PNG QR code so a human can pay the agent. ' +
+        'Incoming payments automatically mark matching requests as paid.',
+      inputSchema: PaymentRequestInputSchema,
+      valueMoving: false,
+      execute: (input) => paymentRequestTool.execute(input),
     }),
   ];
 }
