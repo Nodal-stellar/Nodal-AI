@@ -115,6 +115,7 @@ import { createLogger, generateCorrelationId } from './utils/logger';
 import { spendingTracker, assetKey } from './spending_tracker';
 import { toStroops, tryToStroops, stroopsToString, STROOPS_PER_UNIT } from './utils/amount';
 import { alertApprovalPending, failureAlerts } from './alerts';
+import { notifyApprovalChannels } from './chat_approvals';
 import { dispatchWebhook } from './webhook';
 import { createAgentSigner, Signer } from './signer';
 import { isPaused } from './kill_switch';
@@ -1321,6 +1322,15 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
       taskType: task.type,
       amount,
       expiresAt: new Date(approval.expiresAt).toISOString(),
+    });
+    // Interactive Approve/Deny in Telegram / Slack / Discord, when configured.
+    // Not rate limited like the alert above: every hold must reach an approver.
+    void notifyApprovalChannels({
+      ...approval,
+      correlationId: approval.correlationId ?? null,
+      status: 'pending_approval',
+      decidedAt: null,
+      decidedBy: null,
     });
     return result;
   }

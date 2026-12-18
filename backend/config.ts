@@ -434,6 +434,23 @@ export const EnvSchema = z.object({
   ALERT_WEBHOOK_URL: z.string().url().optional(),
   ALERT_SLACK_WEBHOOK_URL: z.string().url().optional(),
   ALERT_DISCORD_WEBHOOK_URL: z.string().url().optional(),
+
+  // Interactive chat approvals (backend/chat_approvals.ts). Each platform is
+  // enabled only when its required vars and CHAT_APPROVAL_SIGNING_SECRET are set.
+  CHAT_APPROVAL_SIGNING_SECRET: z.string().min(32).optional(),
+  TELEGRAM_BOT_TOKEN: z.string().min(1).optional(),
+  TELEGRAM_ALLOWED_CHAT_IDS: z.string().min(1).optional(),
+  TELEGRAM_WEBHOOK_SECRET: z.string().regex(/^[A-Za-z0-9_-]{1,256}$/).optional(),
+  TELEGRAM_APPROVERS: z.string().optional(),
+  SLACK_BOT_TOKEN: z.string().min(1).optional(),
+  SLACK_SIGNING_SECRET: z.string().min(1).optional(),
+  SLACK_APPROVAL_CHANNEL: z.string().min(1).optional(),
+  SLACK_APPROVERS: z.string().optional(),
+  DISCORD_BOT_TOKEN: z.string().min(1).optional(),
+  DISCORD_PUBLIC_KEY: z.string().regex(/^[0-9a-fA-F]{64}$/).optional(),
+  DISCORD_APPROVAL_CHANNEL_ID: z.string().min(1).optional(),
+  DISCORD_APPROVERS: z.string().optional(),
+
   ALERT_SPENDING_THRESHOLDS: z
     .string()
     .default('0.8,1')
@@ -836,6 +853,20 @@ export interface AgentConfig {
   readonly ALERT_WEBHOOK_URL?: string | undefined;
   readonly ALERT_SLACK_WEBHOOK_URL?: string | undefined;
   readonly ALERT_DISCORD_WEBHOOK_URL?: string | undefined;
+  /** Interactive chat approvals — see backend/chat_approvals.ts. */
+  readonly CHAT_APPROVAL_SIGNING_SECRET?: string | undefined;
+  readonly TELEGRAM_BOT_TOKEN?: string | undefined;
+  readonly TELEGRAM_ALLOWED_CHAT_IDS?: string | undefined;
+  readonly TELEGRAM_WEBHOOK_SECRET?: string | undefined;
+  readonly TELEGRAM_APPROVERS?: string | undefined;
+  readonly SLACK_BOT_TOKEN?: string | undefined;
+  readonly SLACK_SIGNING_SECRET?: string | undefined;
+  readonly SLACK_APPROVAL_CHANNEL?: string | undefined;
+  readonly SLACK_APPROVERS?: string | undefined;
+  readonly DISCORD_BOT_TOKEN?: string | undefined;
+  readonly DISCORD_PUBLIC_KEY?: string | undefined;
+  readonly DISCORD_APPROVAL_CHANNEL_ID?: string | undefined;
+  readonly DISCORD_APPROVERS?: string | undefined;
   /** Spending-limit fractions that trigger alerts. Defaults to [0.8, 1]. */
   readonly ALERT_SPENDING_THRESHOLDS: readonly number[];
   /** Consecutive task failures before an alert is raised. Defaults to 5. */

@@ -57,6 +57,11 @@ import { pauseAgent, resumeAgent, isPaused } from './kill_switch';
 import { assetKey as makeAssetKey } from './spending_tracker';
 import { stroopsToString } from './utils/amount';
 import { getOnChainPolicy } from './policy_account';
+import {
+  DecisionExecutor,
+  getChatApprovalIntegrations,
+  type ChatHandlerResponse,
+} from './chat_approvals';
 
 const log = createLogger('health-server');
 
@@ -454,6 +459,14 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
       return;
     }
 
+    // ── POST /integrations/{telegram,slack,discord} ────────────────────────
+    // Chat approval callbacks. Each platform authenticates its own requests
+    // (secret header / signing secret / Ed25519), so no Bearer token here.
+    if (req.method === 'POST' && req.url?.startsWith(INTEGRATIONS_PREFIX)) {
+      void handleChatIntegration(req, res, agent);
+      return;
+    }
+
     // ── POST /admin/pause ──────────────────────────────────────────────────
     if (req.method === 'POST' && isPath(req, ADMIN_PAUSE_PATH)) {
       if (!isStrictlyAuthenticated(req)) {
@@ -683,6 +696,98 @@ function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
     });
     req.on('error', reject);
   });
+}
+
+const INTEGRATIONS_PREFIX = '/integrations/';
+const MAX_INTEGRATION_BODY_BYTES = 256 * 1024;
+
+/** Read the raw request body (signature checks need the exact bytes). */
+function readRawBody(req: http.IncomingMessage, maxBytes: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('Body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+/** One executor per agent so concurrent presses across platforms are collapsed. */
+const chatExecutors = new WeakMap<PayFiAgent, DecisionExecutor>();
+
+/**
+ * POST /integrations/telegram/webhook, /integrations/slack/interactions,
+ * /integrations/discord/interactions — Approve/Deny callbacks from chat.
+ */
+async function handleChatIntegration(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  agent: PayFiAgent | undefined
+): Promise<void> {
+  const reply = (r: ChatHandlerResponse): void => {
+    res.writeHead(r.status, {
+      'Content-Type': r.contentType ?? 'text/plain',
+      'Content-Length': Buffer.byteLength(r.body),
+    });
+    res.end(r.body);
+    r.followUp?.catch((err: unknown) =>
+      log.error({ msg: 'Chat approval follow-up failed', error: String(err) })
+    );
+  };
+  const json = (status: number, body: unknown): ChatHandlerResponse => ({
+    status,
+    body: JSON.stringify(body),
+    contentType: 'application/json',
+  });
+
+  const path = (req.url ?? '').split('?')[0];
+  const integrations = getChatApprovalIntegrations();
+  const target =
+    path === '/integrations/telegram/webhook'
+      ? integrations.telegram
+      : path === '/integrations/slack/interactions'
+        ? integrations.slack
+        : path === '/integrations/discord/interactions'
+          ? integrations.discord
+          : undefined;
+  if (!target) {
+    reply(json(404, { error: 'Not found' }));
+    return;
+  }
+  if (!agent) {
+    reply(json(503, { error: 'Agent not available' }));
+    return;
+  }
+
+  let raw: string;
+  try {
+    raw = await readRawBody(req, MAX_INTEGRATION_BODY_BYTES);
+  } catch {
+    reply(json(413, { error: 'Body too large' }));
+    return;
+  }
+
+  let executor = chatExecutors.get(agent);
+  if (!executor) {
+    executor = new DecisionExecutor(agent, config.CHAT_APPROVAL_SIGNING_SECRET ?? '');
+    chatExecutors.set(agent, executor);
+  }
+
+  if (target === integrations.telegram && integrations.telegram) {
+    reply(integrations.telegram.handleUpdate(raw, req.headers, executor));
+  } else if (target === integrations.slack && integrations.slack) {
+    reply(integrations.slack.handleInteraction(raw, req.headers, executor));
+  } else if (integrations.discord) {
+    reply(integrations.discord.handleInteraction(raw, req.headers, executor));
+  }
 }
 
 /**

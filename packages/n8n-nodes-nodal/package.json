@@ -1,0 +1,53 @@
+{
+  "name": "n8n-nodes-nodal",
+  "version": "0.1.0",
+  "description": "n8n nodes for Nodal AI — let workflows pay on Stellar, check balances, wait for human approval and react to agent webhooks.",
+  "keywords": [
+    "n8n-community-node-package",
+    "n8n",
+    "nodal",
+    "stellar",
+    "payments",
+    "x402",
+    "ai-agent",
+    "approvals"
+  ],
+  "license": "MIT",
+  "homepage": "https://nodal-stellar.github.io/Nodal-AI/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Nodal-stellar/Nodal-AI.git",
+    "directory": "packages/n8n-nodes-nodal"
+  },
+  "main": "index.js",
+  "files": [
+    "dist",
+    "index.js",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc && node scripts/copy-icons.js",
+    "dev": "tsc --watch",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run build"
+  },
+  "n8n": {
+    "n8nNodesApiVersion": 1,
+    "strict": true,
+    "credentials": [
+      "dist/credentials/NodalApi.credentials.js"
+    ],
+    "nodes": [
+      "dist/nodes/Nodal/Nodal.node.js",
+      "dist/nodes/NodalTrigger/NodalTrigger.node.js"
+    ]
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "n8n-workflow": "^1.82.0",
+    "typescript": "5.9.3"
+  },
+  "peerDependencies": {
+    "n8n-workflow": "*"
+  }
+}

@@ -31,3 +31,68 @@ This document tracks official listings of the **Nodal MCP** server across public
 - *"Check my Nodal Stellar wallet balance and active spend policy."*
 - *"Query the paid API endpoint using `nodal_x402_fetch` within my daily spend limit."*
 - *"Request human approval to send 5 USDC to a counterparty on Stellar."*
+
+---
+
+## Awesome Lists
+
+Curated "awesome" lists bring steady long-term developer traffic. One entry
+per list, matched to each list's existing format and section. Update the
+status column as PRs move (`To open` → `PR open` → `Merged` / `Closed`).
+
+| List | Section | PR | Status | Last checked |
+| :--- | :--- | :--- | :--- | :--- |
+| [stellar/awesome-stellar](https://github.com/stellar/awesome-stellar) | Developer Resources → Tools / Libraries | — | To open | 2026-12-18 |
+| [punkpeye/awesome-mcp-servers](https://github.com/punkpeye/awesome-mcp-servers) | Finance & Fintech | — | To open | 2026-12-18 |
+| [xpaysh/awesome-x402](https://github.com/xpaysh/awesome-x402) | MCP Integration / AI Agents | — | To open | 2026-12-18 |
+| [e2b-dev/awesome-ai-agents](https://github.com/e2b-dev/awesome-ai-agents) | Open-source projects | — | To open | 2026-12-18 |
+| [hamiha70/awesome-402](https://github.com/hamiha70/awesome-402) | Libraries & Tools | — | To open | 2026-12-18 |
+
+Target: PRs open to at least 4 lists.
+
+### Entries (copy-paste)
+
+**awesome-stellar**
+
+```markdown
+- [Nodal AI](https://github.com/Nodal-stellar/Nodal-AI) - Agent kit for AI agents that pay on Stellar: spending limits, human approvals (dashboard, Telegram, Slack, Discord), x402 and an MCP server.
+```
+
+**awesome-mcp-servers** (follow the list's emoji legend: 📇 TypeScript, ☁️/🏠 deployment)
+
+```markdown
+- [Nodal-stellar/Nodal-AI](https://github.com/Nodal-stellar/Nodal-AI) 📇 🏠 ☁️ - Stellar payments for AI agents with spending limits, policy guardrails, human approval and x402 paid-API fetch.
+```
+
+**awesome-x402**
+
+```markdown
+- [Nodal AI](https://github.com/Nodal-stellar/Nodal-AI) - x402 client and server on Stellar for AI agents, with per-asset spending limits, approvals and an MCP server.
+```
+
+**awesome-ai-agents** (this list uses a block per project: category, description, links)
+
+```markdown
+## [Nodal AI](https://github.com/Nodal-stellar/Nodal-AI)
+Payments for AI agents on Stellar with guardrails
+### Category
+Finance, Build your own
+### Description
+- Lets agents pay (Stellar, USDC, x402) inside spending limits and on-chain policy
+- Holds large payments for human approval from a dashboard, Telegram, Slack or Discord
+- Ships an MCP server and an n8n node
+### Links
+- [GitHub](https://github.com/Nodal-stellar/Nodal-AI)
+```
+
+**awesome-402**
+
+```markdown
+- [Nodal AI](https://github.com/Nodal-stellar/Nodal-AI) - TypeScript agent kit that pays HTTP 402 / x402 endpoints on Stellar under spending limits and human approval.
+```
+
+### Checklist per PR
+
+1. Read the list's CONTRIBUTING and match its ordering (usually alphabetical) and punctuation.
+2. One entry per PR, commit message `Add Nodal AI`.
+3. Paste the PR URL into the table and set the status to `PR open`.
