@@ -401,3 +401,19 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: var(--color-border);
 }
+
+/* Task rows that link to a block explorer */
+.task-item.clickable {
+  cursor: pointer;
+}
+
+.task-item.clickable:hover,
+.task-item.clickable:focus-visible {
+  filter: brightness(1.08);
+  outline: none;
+}
+
+.task-explorer-link {
+  font-size: 0.85rem;
+  white-space: nowrap;
+}

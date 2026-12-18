@@ -44,6 +44,7 @@ const log = createLogger("health-server");
 import * as http from 'http';
 import { createHash, randomUUID, timingSafeEqual } from 'crypto';
 import { config, getAdminApiToken } from './config';
+import { explorerLinksFor } from './explorer';
 import { getResults, type PendingApproval } from './persistence';
 import { horizonServer, sorobanServer } from './rpc_client';
 import { db } from './db/client';
@@ -268,6 +269,8 @@ function buildSpendingUsage(): SpendingUsage[] {
 }
 
 const HEALTH_PATH = '/health';
+const LIVEZ_PATH = '/livez';
+const READYZ_PATH = '/readyz';
 const STATUS_PATH = '/status';
 const SPENDING_PATH = '/spending';
 const METRICS_PATH = '/metrics';
@@ -303,6 +306,29 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
     // ── CORS preflight (#966) ─────────────────────────────────────────────
     // Applied before any route so every path answers OPTIONS the same way.
     if (applyCors(req, res)) return;
+
+    // ── GET /livez ─────────────────────────────────────────────────────────
+    // Liveness: the event loop answers. Never probes external dependencies,
+    // so a Horizon outage does not make Kubernetes restart every pod.
+    if (req.method === 'GET' && isPath(req, LIVEZ_PATH)) {
+      sendProbe(res, 200, { status: 'ok' });
+      return;
+    }
+
+    // ── GET /readyz ────────────────────────────────────────────────────────
+    // Readiness: local state needed to serve requests (the database). Remote
+    // RPC health stays on /health so a network blip does not drain traffic.
+    if (req.method === 'GET' && isPath(req, READYZ_PATH)) {
+      void checkDatabase().then(
+        (database) =>
+          sendProbe(res, database === 'up' ? 200 : 503, {
+            status: database === 'up' ? 'ok' : 'unavailable',
+            components: { database },
+          }),
+        () => sendProbe(res, 503, { status: 'unavailable' })
+      );
+      return;
+    }
 
     // ── GET /health ────────────────────────────────────────────────────────
     if (req.method === 'GET' && isPath(req, HEALTH_PATH)) {
@@ -544,6 +570,16 @@ export function startHealthServer(agent?: PayFiAgent): http.Server {
 
 // ─── Route handlers ───────────────────────────────────────────────────────────
 
+function sendProbe(res: http.ServerResponse, status: number, body: Record<string, unknown>): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(payload),
+    'Cache-Control': 'no-store',
+  });
+  res.end(payload);
+}
+
 async function handleHealth(_req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   try {
     // Probed concurrently: run serially and a slow Horizon delays the Soroban
@@ -642,7 +678,12 @@ function handleResults(req: http.IncomingMessage, res: http.ServerResponse, url:
       MAX_RESULTS_LIMIT
     );
     const offset = parseNonNegativeInt(url.searchParams.get('offset'), 0);
-    const body = JSON.stringify({ results: getResults(limit, offset) });
+    // explorerUrl is derived on read so rows persisted before it existed get links too.
+    const results = getResults(limit, offset).map((r) => ({
+      ...explorerLinksFor(config.STELLAR_NETWORK, r.data),
+      ...r,
+    }));
+    const body = JSON.stringify({ results });
 
     res.writeHead(200, {
       'Content-Type': 'application/json',

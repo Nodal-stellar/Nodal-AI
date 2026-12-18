@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import type React from 'react';
 import axios from 'axios';
 import './App.css';
 
@@ -24,6 +25,19 @@ interface TaskResult {
   success: boolean;
   error?: string;
   data?: unknown;
+  /** Block-explorer link for the task's transaction, set by the agent when it has one. */
+  explorerUrl?: string;
+}
+
+/** Only http(s) links are rendered, so a tampered result cannot inject a javascript: URL. */
+function safeExplorerUrl(url: string | undefined): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
 }
 
 // The admin token can pause the agent and approve payments, so it is never
@@ -379,18 +393,49 @@ function App() {
             <p className="empty-state">No task history</p>
           ) : (
             <div className="tasks-list">
-              {tasks.map((task, index) => (
-                <div key={index} className={`task-item ${task.success ? 'success' : 'failure'}`}>
-                  <div className="task-info">
-                    <div className="task-type">{task.taskType}</div>
-                    <div className="task-time">{new Date(task.timestamp).toLocaleString()}</div>
+              {tasks.map((task, index) => {
+                const explorerUrl = safeExplorerUrl(task.explorerUrl);
+                const openExplorer = () => {
+                  if (explorerUrl) window.open(explorerUrl, '_blank', 'noopener,noreferrer');
+                };
+                return (
+                  <div
+                    key={index}
+                    className={`task-item ${task.success ? 'success' : 'failure'}${explorerUrl ? ' clickable' : ''}`}
+                    {...(explorerUrl
+                      ? {
+                          role: 'link',
+                          tabIndex: 0,
+                          title: 'View transaction on block explorer',
+                          onClick: openExplorer,
+                          onKeyDown: (e: React.KeyboardEvent) => {
+                            if (e.key === 'Enter') openExplorer();
+                          },
+                        }
+                      : {})}
+                  >
+                    <div className="task-info">
+                      <div className="task-type">{task.taskType}</div>
+                      <div className="task-time">{new Date(task.timestamp).toLocaleString()}</div>
+                    </div>
+                    <div className={`task-status ${task.success ? 'success' : 'failure'}`}>
+                      {task.success ? '✓ Success' : '✗ Failed'}
+                    </div>
+                    {explorerUrl && (
+                      <a
+                        className="task-explorer-link"
+                        href={explorerUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        View on explorer ↗
+                      </a>
+                    )}
+                    {task.error && <div className="task-error">{task.error}</div>}
                   </div>
-                  <div className={`task-status ${task.success ? 'success' : 'failure'}`}>
-                    {task.success ? '✓ Success' : '✗ Failed'}
-                  </div>
-                  {task.error && <div className="task-error">{task.error}</div>}
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
