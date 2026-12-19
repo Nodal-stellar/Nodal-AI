@@ -6,23 +6,24 @@
  * Covers:
  *   - Over-threshold payment is held (not submitted) → appears in GET /approvals
  *   - Approve path  → executes exactly once, tx submitted
- *   - Double-approve → 409, still only one submission
+ *   - Double-approve → returns the decided approval, still only one submission
  *   - Deny path     → 200, nothing submitted
- *   - Approve-after-deny → 409
- *   - Expiry path   → 409
+ *   - Approve-after-deny → stays denied, nothing submitted
+ *   - Expiry path   → stays expired, nothing submitted
  *   - Under-threshold → executes immediately (no hold)
- *   - Webhook fires with pendingApproval=true when held
- *   - Unknown ID    → 409
- *   - Bad action body → 400
+ *   - A correlation ID cannot be used to skip the hold
+ *   - Missing token → 401
+ *   - Unknown ID    → 404
+ *   - Bad decision body → 400
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as http from "http";
 import Database from "better-sqlite3";
 import { Account, Networks } from "@stellar/stellar-sdk";
-import { PayFiAgent } from "../../backend/agent";
+import { PayFiAgent, type AgentResult } from "../../backend/agent";
 import { createHealthServer } from "../../backend/server";
-import { InMemoryApprovalStore, approvalStore } from "../../backend/approval_store";
+import { ErrorType } from "../../backend/errors";
 import { _setDb } from "../../backend/persistence";
 
 // ─── Mocks ────────────────────────────────────────────────────────────────────
@@ -46,6 +47,7 @@ vi.mock("../../backend/rpc_client", () => ({
 vi.mock("../../backend/config", () => ({
   config: {
     STELLAR_NETWORK:      "testnet",
+    APPROVAL_THRESHOLDS_MAP: new Map<string, string>(),
     HORIZON_URL:          "https://horizon-testnet.stellar.org",
     SOROBAN_RPC_URL:      "https://soroban-testnet.stellar.org",
     AGENT_PUBLIC_KEY:
@@ -55,6 +57,13 @@ vi.mock("../../backend/config", () => ({
       "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
     AGENT_SPENDING_LIMIT: "10000",
     APPROVAL_THRESHOLD:   "50",
+    APPROVAL_TTL_MS:      3_600_000,
+    APPROVAL_MIN_APPROVERS: 1,
+    APPROVER_TOKENS_MAP:  new Map<string, string>(),
+    PAYMENT_DESTINATION_POLICY: "open",
+    PAYMENT_DESTINATIONS: [],
+    SPENDING_LIMITS_MAP:  new Map<string, string>(),
+    SPENDING_LIMITS_ALLOW_UNKNOWN: true,
     MAX_RETRIES:          3,
     RETRY_DELAY_MS:       50,
     MAX_CONCURRENT_TASKS: 10,
@@ -68,6 +77,7 @@ vi.mock("../../backend/config", () => ({
     }),
   },
   MAINNET_SPENDING_CAP: 10000,
+  getAdminApiToken: () => "test-admin-token",
 }));
 
 vi.mock("../../backend/webhook", () => ({
@@ -91,19 +101,11 @@ function makePayload(amount: string) {
 }
 
 function initMemDb(): Database.Database {
-  const db = new Database(":memory:");
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS agent_results (
-      id            INTEGER PRIMARY KEY AUTOINCREMENT,
-      timestamp     TEXT    NOT NULL,
-      taskType      TEXT    NOT NULL,
-      success       INTEGER NOT NULL,
-      data          TEXT,
-      error         TEXT,
-      correlationId TEXT
-    )
-  `);
-  return db;
+  return new Database(":memory:");
+}
+
+function approvalIdOf(result: AgentResult): string {
+  return (result.data as { approvalId: string }).approvalId;
 }
 
 function makeAccount() {
@@ -115,6 +117,7 @@ async function req(
   method: string,
   path: string,
   body?: object,
+  token: string | null = "test-admin-token",
 ): Promise<{ status: number; json: unknown }> {
   const { port } = server.address() as { port: number };
   return new Promise((resolve, reject) => {
@@ -127,6 +130,7 @@ async function req(
         method,
         headers: {
           "Content-Type": "application/json",
+          ...(token !== null && { Authorization: `Bearer ${token}` }),
           ...(payload !== undefined && {
             "Content-Length": Buffer.byteLength(payload),
           }),
@@ -152,7 +156,7 @@ async function req(
 describe("Approval flow integration (#1003)", () => {
   let agent:  PayFiAgent;
   let server: http.Server;
-  const store = approvalStore as InMemoryApprovalStore;
+  let db: Database.Database;
 
   beforeEach(async () => {
     vi.clearAllMocks();
@@ -167,9 +171,8 @@ describe("Approval flow integration (#1003)", () => {
     vi.mocked(rpc.resolveNetworkPassphrase).mockReturnValue(Networks.TESTNET);
 
     // Fresh in-memory DB with schema so saveResult never fails
-    _setDb(initMemDb());
-    // Reset approval store state between tests
-    store.reset();
+    db = initMemDb();
+    _setDb(db);
 
     agent  = new PayFiAgent();
     server = createHealthServer(agent);
@@ -194,8 +197,8 @@ describe("Approval flow integration (#1003)", () => {
       payload: makePayload("100"),
     });
 
-    expect(result.pendingApproval).toBe(true);
-    expect(typeof result.approvalId).toBe("string");
+    expect(result.errorType).toBe(ErrorType.PendingApproval);
+    expect(typeof approvalIdOf(result)).toBe("string");
     expect(result.success).toBe(false);
     expect(vi.mocked(submitTransaction)).not.toHaveBeenCalled();
   });
@@ -222,7 +225,7 @@ describe("Approval flow integration (#1003)", () => {
     });
 
     const { status, json } = await req(
-      server, "POST", `/approvals/${held.approvalId}`, { action: "approve" },
+      server, "POST", `/approvals/${approvalIdOf(held)}`, { decision: "approve" },
     );
 
     expect(status).toBe(200);
@@ -232,9 +235,9 @@ describe("Approval flow integration (#1003)", () => {
     expect(vi.mocked(submitTransaction)).toHaveBeenCalledTimes(1);
   });
 
-  // 4 ── double-approve → 409, still one submission ──────────────────────────
+  // 4 ── double-approve → still one submission ──────────────────────────
 
-  it("second approve on same ID returns 409 and does not submit again", async () => {
+  it("second approve on same ID does not submit again", async () => {
     const { submitTransaction } = await import("../../backend/rpc_client");
     const held = await agent.run({
       type: "stellar_payment",
@@ -242,15 +245,17 @@ describe("Approval flow integration (#1003)", () => {
     });
 
     const first = await req(
-      server, "POST", `/approvals/${held.approvalId}`, { action: "approve" },
+      server, "POST", `/approvals/${approvalIdOf(held)}`, { decision: "approve" },
     );
     expect(first.status).toBe(200);
     expect(vi.mocked(submitTransaction)).toHaveBeenCalledTimes(1);
 
     const second = await req(
-      server, "POST", `/approvals/${held.approvalId}`, { action: "approve" },
+      server, "POST", `/approvals/${approvalIdOf(held)}`, { decision: "approve" },
     );
-    expect(second.status).toBe(409);
+    expect(second.status).toBe(200);
+    expect(second.json).not.toHaveProperty("result");
+    expect((second.json as { approval: { status: string } }).approval.status).toBe("approved");
     expect(vi.mocked(submitTransaction)).toHaveBeenCalledTimes(1);
   });
 
@@ -264,7 +269,7 @@ describe("Approval flow integration (#1003)", () => {
     });
 
     const { status, json } = await req(
-      server, "POST", `/approvals/${held.approvalId}`, { action: "deny" },
+      server, "POST", `/approvals/${approvalIdOf(held)}`, { decision: "deny" },
     );
 
     expect(status).toBe(200);
@@ -273,37 +278,43 @@ describe("Approval flow integration (#1003)", () => {
     expect(vi.mocked(submitTransaction)).not.toHaveBeenCalled();
   });
 
-  // 6 ── approve after deny → 409 ───────────────────────────────────────────
+  // 6 ── approve after deny ───────────────────────────────────────────
 
-  it("cannot approve a denied task — returns 409", async () => {
+  it("cannot approve a denied task", async () => {
     const held = await agent.run({
       type: "stellar_payment",
       payload: makePayload("100"),
     });
-    await req(server, "POST", `/approvals/${held.approvalId}`, { action: "deny" });
+    await req(server, "POST", `/approvals/${approvalIdOf(held)}`, { decision: "deny" });
 
-    const { status } = await req(
-      server, "POST", `/approvals/${held.approvalId}`, { action: "approve" },
+    const { json } = await req(
+      server, "POST", `/approvals/${approvalIdOf(held)}`, { decision: "approve" },
     );
-    expect(status).toBe(409);
+    const { submitTransaction } = await import("../../backend/rpc_client");
+    expect((json as { approval: { status: string } }).approval.status).toBe("denied");
+    expect(vi.mocked(submitTransaction)).not.toHaveBeenCalled();
   });
 
-  // 7 ── expiry → 409 ───────────────────────────────────────────────────────
+  // 7 ── expiry ───────────────────────────────────────────────────────
 
-  it("expired approval cannot be approved — returns 409", async () => {
+  it("expired approval cannot be approved", async () => {
     const held = await agent.run({
       type: "stellar_payment",
       payload: makePayload("100"),
     });
 
-    // Backdate expiresAt directly on the entry so store treats it as expired
-    const entry = store.entries.get(held.approvalId!)!;
-    entry.expiresAt = new Date(Date.now() - 1).toISOString();
-
-    const { status } = await req(
-      server, "POST", `/approvals/${held.approvalId}`, { action: "approve" },
+    // Backdate expiresAt directly on the row
+    db.prepare("UPDATE pending_approvals SET expiresAt = ? WHERE id = ?").run(
+      Date.now() - 1,
+      approvalIdOf(held),
     );
-    expect(status).toBe(409);
+
+    const { json } = await req(
+      server, "POST", `/approvals/${approvalIdOf(held)}`, { decision: "approve" },
+    );
+    const { submitTransaction } = await import("../../backend/rpc_client");
+    expect((json as { approval: { status: string } }).approval.status).toBe("expired");
+    expect(vi.mocked(submitTransaction)).not.toHaveBeenCalled();
   });
 
   // 8 ── under-threshold executes immediately ────────────────────────────────
@@ -315,40 +326,50 @@ describe("Approval flow integration (#1003)", () => {
       payload: makePayload("10"),  // 10 ≤ threshold of 50
     });
 
-    expect(result.pendingApproval).toBeUndefined();
     expect(result.success).toBe(true);
     expect(vi.mocked(submitTransaction)).toHaveBeenCalledTimes(1);
   });
 
-  // 9 ── webhook fires with pendingApproval=true ─────────────────────────────
+  // 9 ── the hold cannot be skipped from outside ─────────────────────────────
 
-  it("dispatches webhook with pendingApproval=true when task is held", async () => {
-    const { dispatchWebhook } = await import("../../backend/webhook");
-    await agent.run({ type: "stellar_payment", payload: makePayload("100") });
+  it("a correlation ID that looks pre-approved is still held", async () => {
+    const { submitTransaction } = await import("../../backend/rpc_client");
+    const result = await agent.run({
+      type: "stellar_payment",
+      payload: makePayload("100"),
+      correlationId: "approved:anything",
+    });
 
-    expect(vi.mocked(dispatchWebhook)).toHaveBeenCalledWith(
-      expect.objectContaining({ pendingApproval: true }),
-    );
+    expect(result.errorType).toBe(ErrorType.PendingApproval);
+    expect(vi.mocked(submitTransaction)).not.toHaveBeenCalled();
   });
 
-  // 10 ── unknown ID → 409 ──────────────────────────────────────────────────
-
-  it("POST /approvals/unknown-id returns 409", async () => {
+  it("POST /approvals/:id without a token returns 401", async () => {
+    const held = await agent.run({ type: "stellar_payment", payload: makePayload("100") });
     const { status } = await req(
-      server, "POST", "/approvals/does-not-exist-00000000", { action: "approve" },
+      server, "POST", `/approvals/${approvalIdOf(held)}`, { decision: "approve" }, null,
     );
-    expect(status).toBe(409);
+    expect(status).toBe(401);
   });
 
-  // 11 ── invalid action → 400 ──────────────────────────────────────────────
+  // 10 ── unknown ID → 404 ──────────────────────────────────────────────────
 
-  it("POST /approvals/:id with invalid action returns 400", async () => {
+  it("POST /approvals/unknown-id returns 404", async () => {
+    const { status } = await req(
+      server, "POST", "/approvals/does-not-exist-00000000", { decision: "approve" },
+    );
+    expect(status).toBe(404);
+  });
+
+  // 11 ── invalid decision → 400 ──────────────────────────────────────────────
+
+  it("POST /approvals/:id with invalid decision returns 400", async () => {
     const held = await agent.run({
       type: "stellar_payment",
       payload: makePayload("100"),
     });
     const { status } = await req(
-      server, "POST", `/approvals/${held.approvalId}`, { action: "invalid" },
+      server, "POST", `/approvals/${approvalIdOf(held)}`, { decision: "invalid" },
     );
     expect(status).toBe(400);
   });

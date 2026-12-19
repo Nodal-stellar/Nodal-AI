@@ -29,10 +29,10 @@
  */
 
 import { randomUUID } from 'crypto';
-import { Keypair } from '@stellar/stellar-sdk';
+import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import { z } from 'zod';
 import { config } from '../config';
-import { AgentPausedError, ValidationError } from '../errors';
+import { AgentPausedError, SimulatedChannelError, ValidationError } from '../errors';
 import { isPaused } from '../kill_switch';
 import { resolveNetworkPassphrase } from '../rpc_client';
 import { createAgentSigner, Signer } from '../signer';
@@ -40,7 +40,7 @@ import { assetKeyForPaymentAsset, spendingTracker } from '../spending_tracker';
 import { getStorage } from '../db/storage';
 import { createLogger } from '../utils/logger';
 import { toStroops } from '../utils/amount';
-import { caip2Network } from '../x402/middleware';
+import { toCaip2 } from '../network';
 import { emitAlert } from '../alerts';
 import { dispatchWebhook } from '../webhook';
 import { recordMppChannelTransition } from '../metrics';
@@ -89,8 +89,6 @@ export interface ChannelState {
   openedAt: string; // ISO timestamp
   timeoutAt: string; // ISO timestamp
   closedAt?: string | undefined;
-  /** SpendingTracker reservation holding `totalAmount` against the limit. */
-  reservationId?: string | undefined;
   latestCommitment?: ChannelCommitment | undefined; // JSON-serialized
   /**
    * Spending tracker reservation ID for the total channel amount.
@@ -509,11 +507,12 @@ export class MppSessionClient {
       'MPP session close: committing participant balance, releasing remainder'
     );
 
-    spendingTracker.commit(reservationId);
-    // Commit only what the participant actually received
-    spendingTracker.record(participantBalanceStr);
-    // Release the rest (agent's balance) back to the window
-    spendingTracker.release(reservationId);
+    // Free the full hold first so recording the smaller, real spend cannot
+    // breach the limit the hold was already counted against.
+    releaseChannelReservation(state);
+    if (BigInt(commitment.participantBalance) > 0n) {
+      spendingTracker.record(participantBalanceStr, assetKeyForPaymentAsset(state.asset));
+    }
 
     log.warn(
       { channelId },

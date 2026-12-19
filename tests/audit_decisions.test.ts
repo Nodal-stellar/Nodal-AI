@@ -26,7 +26,13 @@ import { TriggerManager, type Trigger } from '../backend/triggers';
 import { getStorage } from '../backend/db/storage';
 
 vi.mock('../backend/config', () => ({
-  config: { PAUSED: false, KILL_SWITCH_SYNC_INTERVAL_MS: 2_000 },
+  config: {
+    PAUSED: false,
+    KILL_SWITCH_SYNC_INTERVAL_MS: 2_000,
+    STELLAR_NETWORK: 'testnet',
+    HORIZON_URL: 'https://horizon-testnet.stellar.org',
+    SOROBAN_RPC_URL: 'https://soroban-testnet.stellar.org',
+  },
 }));
 
 vi.mock('../backend/webhook', () => ({

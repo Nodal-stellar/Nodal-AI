@@ -33,7 +33,7 @@ import type {
 import { AUDIT_GENESIS_HASH, computeAuditHash } from '../persistence';
 import type { Trigger, TriggerSource } from '../triggers';
 import { migratePostgres } from './migrate';
-import type { MppSessionRecord, Storage } from './storage';
+import type { MppSessionRecord, ReserveSpendingOptions, Storage } from './storage';
 
 /** Advisory-lock key serialising audit-log appends. Arbitrary but fixed. */
 const AUDIT_LOCK_KEY = 7_440_744;
@@ -219,6 +219,14 @@ export class PostgresStorage implements Storage {
     return rows[0]?.value;
   }
 
+  async setPaused(paused: boolean): Promise<void> {
+    await this.saveAgentState('paused', String(paused));
+  }
+
+  async isPaused(): Promise<boolean> {
+    return (await this.loadAgentState('paused')) === 'true';
+  }
+
   // ─── Spending window ────────────────────────────────────────────────────────
 
   async saveSpendingRecord(record: SpendingRecord): Promise<void> {
@@ -365,7 +373,7 @@ export class PostgresStorage implements Storage {
   // ─── Approvals ──────────────────────────────────────────────────────────────
 
   async savePendingApproval(
-    approval: Omit<PendingApproval, 'status' | 'decidedAt'>
+    approval: Omit<PendingApproval, 'status' | 'decidedAt' | 'decidedBy'>
   ): Promise<void> {
     await this.pool.query(
       `INSERT INTO pending_approvals
@@ -385,7 +393,7 @@ export class PostgresStorage implements Storage {
 
   async getPendingApproval(id: string): Promise<PendingApproval | undefined> {
     const { rows } = await this.pool.query(
-      `SELECT id, "taskType", payload, amount, "correlationId", status, "createdAt", "expiresAt", "decidedAt"
+      `SELECT id, "taskType", payload, amount, "correlationId", status, "createdAt", "expiresAt", "decidedAt", "decidedBy"
        FROM pending_approvals WHERE id = $1`,
       [id]
     );
@@ -401,12 +409,13 @@ export class PostgresStorage implements Storage {
       createdAt: Number(r.createdAt),
       expiresAt: Number(r.expiresAt),
       decidedAt: r.decidedAt !== null ? Number(r.decidedAt) : null,
+      decidedBy: r.decidedBy ?? null,
     };
   }
 
   async listPendingApprovals(): Promise<PendingApproval[]> {
     const { rows } = await this.pool.query(
-      `SELECT id, "taskType", payload, amount, "correlationId", status, "createdAt", "expiresAt", "decidedAt"
+      `SELECT id, "taskType", payload, amount, "correlationId", status, "createdAt", "expiresAt", "decidedAt", "decidedBy"
        FROM pending_approvals WHERE status = 'pending_approval' ORDER BY "createdAt" ASC`
     );
     return rows.map((r: any) => ({
@@ -419,19 +428,21 @@ export class PostgresStorage implements Storage {
       createdAt: Number(r.createdAt),
       expiresAt: Number(r.expiresAt),
       decidedAt: r.decidedAt !== null ? Number(r.decidedAt) : null,
+      decidedBy: r.decidedBy ?? null,
     }));
   }
 
   async decideApproval(
     id: string,
     decision: 'approved' | 'denied',
-    now: number = Date.now()
+    now: number = Date.now(),
+    decidedBy: string | null = null
   ): Promise<boolean> {
     return withTransaction(this.pool, async (client) => {
       const updateRes = await client.query(
-        `UPDATE pending_approvals SET status = $1, "decidedAt" = $2
+        `UPDATE pending_approvals SET status = $1, "decidedAt" = $2, "decidedBy" = $4
          WHERE id = $3 AND status = 'pending_approval' AND "expiresAt" > $2`,
-        [decision, now, id]
+        [decision, now, id, decidedBy]
       );
       if ((updateRes.rowCount ?? 0) !== 1) return false;
       await client.query(

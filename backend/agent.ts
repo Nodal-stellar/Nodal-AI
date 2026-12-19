@@ -10,35 +10,6 @@
  *   - The spending limit is enforced here before delegating to tools.
  */
 
-// Updated imports
-import { EventEmitter } from "events";
-import { rpc } from "@stellar/stellar-sdk";
-import { config, MAINNET_SPENDING_CAP } from "./config";
-import { logger } from "./logger";
-import { saveResult } from "./persistence";
-import { StructuredError, ErrorType, getErrorType } from "./errors";
-import { StellarPaymentTool } from "./tools/StellarPaymentTool";
-import { SorobanInvokeTool } from "./tools/SorobanInvokeTool";
-import { X402PaymentTool, X402Challenge, X402ChallengeSchema } from "./tools/X402PaymentTool";
-import { AccountInfoTool } from "./tools/AccountInfoTool";
-import { TrustlineTool } from "./tools/TrustlineTool";
-import { MultiSigPaymentTool } from "./tools/MultiSigPaymentTool";
-import { BatchPaymentTool } from "./tools/BatchPaymentTool";
-import { SorobanQueryTool } from "./tools/SorobanQueryTool";
-import { BalanceCheckTool } from "./tools/BalanceCheckTool";
-import { PathPaymentTool } from "./tools/PathPaymentTool";
-import { FeeBumpTool } from "./tools/FeeBumpTool";
-import { DexOfferTool } from "./tools/DexOfferTool";
-import { listen as listenContractEvents } from "./tools/ContractEventListener";
-
-import { horizonServer } from "./rpc_client";
-import { createLogger, generateCorrelationId } from "./utils/logger";
-import { SpendingTracker } from "./spending_tracker";
-import { dispatchWebhook } from "./webhook";
-import { approvalStore } from "./approval_store";
-
-// Instantiate a singleton tracker
-export const spendingTracker = new SpendingTracker();
 import { EventEmitter } from 'events';
 import { createHash, randomUUID } from 'crypto';
 import { rpc } from '@stellar/stellar-sdk';
@@ -56,7 +27,10 @@ import {
   expirePendingApprovals,
   saveAgentState,
   loadAgentState,
-  getIdempotencyResult,
+  recordApprovalVote,
+  getApprovalVotes,
+  claimIdempotencyKey,
+  releaseIdempotencyKey,
   saveIdempotencyResult,
   pruneIdempotencyKeys,
   PendingApproval,
@@ -103,7 +77,7 @@ import {
   ContractStorageWatcherOptions,
   StorageChangeEvent,
 } from './tools/ContractStorageWatcherTool';
-import { X402FetchClient, type X402FetchResult } from './x402/client';
+import { X402FetchClient, type X402FetchOptions, X402FetchResult } from './x402/client';
 import type { AgentTool, ToolContext } from './tools/AgentTool';
 import { createBuiltinTools } from './tools/builtin';
 import { queueDepth, recordTask } from './metrics';
@@ -132,50 +106,6 @@ export type { AgentEvents };
  */
 export function _resetSpendingTrackerForTests(): void {
   spendingTracker._resetForTests();
-}
-
-// ─── Approval threshold helper ────────────────────────────────────────────────
-
-/**
- * Extract the numeric payment amount from a task payload.
- * Returns NaN when no recognised amount field is present.
- */
-function extractPaymentAmount(task: AgentTask): number {
-  const p = task.payload as Record<string, unknown>;
-  // Most payment tools use "amount"; path_payment uses "sendAmount";
-  // batch_payment sums individual amounts.
-  if (task.type === "batch_payment") {
-    const payments = Array.isArray(p?.payments) ? p.payments : [];
-    return payments.reduce((sum: number, pay: unknown) => {
-      const amt = parseFloat((pay as Record<string, unknown>)?.amount as string);
-      return sum + (isNaN(amt) ? 0 : amt);
-    }, 0);
-  }
-  if (task.type === "path_payment") return parseFloat(p?.sendAmount as string);
-  return parseFloat(p?.amount as string);
-}
-
-/**
- * Returns true when the task payload's amount exceeds the configured
- * `APPROVAL_THRESHOLD` and that threshold is non-zero.
- */
-function requiresApproval(task: AgentTask): boolean {
-  const threshold = parseFloat(config.APPROVAL_THRESHOLD);
-  if (isNaN(threshold) || threshold <= 0) return false;
-
-  // Only payment-moving task types are subject to approval.
-  const guarded: AgentTask["type"][] = [
-    "stellar_payment",
-    "x402_respond",
-    "multisig_payment",
-    "batch_payment",
-    "path_payment",
-    "dex_offer",
-  ];
-  if (!guarded.includes(task.type)) return false;
-
-  const amount = extractPaymentAmount(task);
-  return !isNaN(amount) && amount > threshold;
 }
 
 // ─── Spending limit guard ─────────────────────────────────────────────────────
@@ -261,6 +191,9 @@ function taskSpends(task: AgentTask): TaskSpend[] {
     case 'dex_offer':
       // Only guard non-zero amounts (delete action sets amount to "0")
       return p.amount && p.amount !== '0' ? one(p.amount, assetObjectKey(p.selling)) : [];
+
+    case 'cross_border_payment':
+      return one(p.amount, assetFieldsKey(p.assetCode, p.assetIssuer, 'XLM'));
 
     case 'claimable_balance':
       // Only creating a balance moves value; claiming one has no amount to guard.
@@ -692,16 +625,6 @@ export interface AgentResult {
    * unless the caller supplies one on the task.
    */
   correlationId?: string;
-  /**
-   * When the task requires human approval before execution, this field is set
-   * to the approval ID returned by the approval store.  The task has NOT been
-   * submitted; call `POST /approvals/:id` to approve or deny it.
-   */
-  approvalId?: string;
-  /**
-   * Set to true when the task was held for human approval rather than executed.
-   */
-  pendingApproval?: boolean;
   /** Wall-clock time in milliseconds spent executing the task (from dispatch to completion/failure). */
   durationMs?: number;
   /**
@@ -722,24 +645,37 @@ export interface AgentResult {
  * keeps working.
  */
 export const VALUE_MOVING_TASK_TYPES: ReadonlySet<TaskType> = new Set<TaskType>([
-  'stellar_payment',
-  'soroban_invoke',
-  'x402_respond',
+  // These sign and submit from the agent account without moving an amount, so
+  // the registry does not flag them `valueMoving`, but they must stop too.
   'change_trust',
-  'multisig_payment',
-  'batch_payment',
-  'path_payment',
   'fee_bump',
-  'dex_offer',
-  'liquidity_pool',
   'data_entry',
   'sequence_number',
-  'sponsored_account',
   'soroban_deploy',
-  'swap',
   'set_options',
-  'cross_border_payment',
-  'claimable_balance',
+  // Everything that moves funds is derived from the builtin tool registry's `valueMoving` flag (#949) so the
+  // set cannot drift from the tool definitions. The tools are only inspected
+  // here, never executed, so a placeholder signer is sufficient.
+  ...createBuiltinTools(createAgentSigner())
+    .filter((tool) => tool.valueMoving)
+    .map((tool) => tool.name as TaskType),
+]);
+
+/**
+ * Error types that are transient: the idempotency key is released rather than
+ * cached so a retry with the same key re-executes (#950). Everything else
+ * (validation, policy, insufficient funds / op_underfunded, contract and tx
+ * failures) is definitive and cached.
+ */
+const RETRYABLE_ERROR_TYPES: ReadonlySet<string> = new Set<string>([
+  ErrorType.NetworkTimeout,
+  ErrorType.RateLimitError,
+  ErrorType.SimulationBudgetExceeded,
+  ErrorType.AgentPaused,
+  ErrorType.PendingApproval,
+  ErrorType.AgentShuttingDown,
+  ErrorType.IdempotencyInProgress,
+  ErrorType.UnknownError,
 ]);
 
 /** True when a failed result is transient and must not be cached under its idempotency key. */
@@ -822,8 +758,8 @@ function sanitizePayload(payload: unknown): unknown {
 
 // ─── Audit log ────────────────────────────────────────────────────────────────
 
-function optionalString(value: unknown): string | null {
-  return typeof value === 'string' && value.length > 0 ? value : null;
+function optionalString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
 /**
@@ -848,15 +784,17 @@ function buildAuditEntry(
   const assetCode = optionalString(p.assetCode);
   const assetIssuer = optionalString(p.assetIssuer);
 
+  const destination = optionalString(p.destination ?? p.payTo);
+  const amount = optionalString(p.amount);
   return {
     ts,
     correlationId,
     taskType: task.type,
     txHash,
-    envelopeHash: envelopeXdr ? createHash('sha256').update(envelopeXdr).digest('hex') : null,
-    destination: optionalString(p.destination ?? p.payTo),
-    asset: assetCode ? (assetIssuer ? `${assetCode}:${assetIssuer}` : assetCode) : null,
-    amount: optionalString(p.amount),
+    ...(envelopeXdr && { envelopeHash: createHash('sha256').update(envelopeXdr).digest('hex') }),
+    ...(destination && { destination }),
+    ...(assetCode && { asset: assetIssuer ? `${assetCode}:${assetIssuer}` : assetCode }),
+    ...(amount && { amount }),
   };
 }
 
@@ -1131,14 +1069,19 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
    * @param init - Optional `RequestInit` forwarded to both probe and paid requests.
    * @returns Response and optional `SettleResponse` from the PAYMENT-RESPONSE header.
    */
-  async fetchPaid(url: string | URL, init?: RequestInit): Promise<X402FetchResult> {
+  async fetchPaid(
+    url: string | URL,
+    init?: RequestInit,
+    options?: X402FetchOptions
+  ): Promise<X402FetchResult> {
     if (!this._x402FetchClient) {
       this._x402FetchClient = new X402FetchClient(this.signer);
     }
-    return this._x402FetchClient.fetch(url, init);
+    return this._x402FetchClient.fetch(url, init, options);
   }
 
   /**
+   * Release every listener and stream this agent holds.
    *
    * Must be called by the lifecycle manager when an agent instance is
    * decommissioned or stopped. Failure to call destroy() prevents the garbage
@@ -1163,30 +1106,7 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
     logger.info('Agent destroyed — all event listeners removed');
   }
 
-  /**
-   * Execute a previously held task after an operator approves it.
-   *
-   * Calls `approvalStore.approve(id)` (which throws on unknown /
-   * already-processed / expired IDs), then re-dispatches the original task
-   * through `run()` while bypassing the approval gate for this specific call.
-   */
-  async executeApproved(approvalId: string): Promise<AgentResult> {
-    const entry = approvalStore.approve(approvalId);
-    this._preApprovedIds.add(approvalId);
-    try {
-      return await this.run({
-        ...entry.task,
-        // Carry original correlationId so logs are linkable to the held result
-        correlationId: entry.task.correlationId ?? `approved:${approvalId}`,
-      });
-    } finally {
-      this._preApprovedIds.delete(approvalId);
-    }
-  }
-
-  /** Approval IDs currently executing — these bypass the threshold gate. */
-  private readonly _preApprovedIds = new Set<string>();
-
+  /** Stop accepting tasks and settle every queued one as shutting down. */
   drain(): void {
     this.isDraining = true;
     // Queued tasks have not started, so settle them now rather than letting
@@ -1197,10 +1117,6 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
     }
     logger.info({ rejectedQueuedTasks: queued.length }, 'Agent draining — rejecting new tasks');
   }
-  async waitForPendingTasks(): Promise<void> {
-    if (this.activeTasks === 0) return;
-    logger.info("Waiting for pending tasks to finish", { activeTasks: this.activeTasks });
-    return new Promise<void>((resolve) => {
 
   private shuttingDownResult(task: AgentTask, correlationId: string): AgentResult {
     return {
@@ -1267,13 +1183,9 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
     if (task.requireApproval) {
       amount = amount ?? '0';
     } else {
-      if (config.APPROVAL_THRESHOLD === undefined) return null;
-      if (amount === null) return null;
-      const amtStroops = tryToStroops(amount);
-      const threshStroops = tryToStroops(config.APPROVAL_THRESHOLD);
-      if (amtStroops === null || threshStroops === null || !(amtStroops > threshStroops)) {
-        return null;
-      }
+      exceeded = findExceededApprovalThreshold(task);
+      if (exceeded === null) return null;
+      amount = exceeded.amount;
     }
 
     const reservationIds = reserveTaskSpends(task);
@@ -1675,34 +1587,6 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
     taskLog: ReturnType<typeof createLogger>
   ): Promise<AgentResult> {
     this.activeTasks++;
-    taskLog.info({ taskType: task.type }, "Running task");
-    try {
-      // ── Approval gate: hold tasks that exceed APPROVAL_THRESHOLD ──────────
-      // Pre-approved tasks (from executeApproved()) skip this gate.
-      const isPreApproved =
-        correlationId.startsWith("approved:") ||
-        this._preApprovedIds.has(correlationId.replace("approved:", ""));
-      if (!isPreApproved && requiresApproval(task)) {        this.activeTasks--;
-        const approvalId = approvalStore.hold(task);
-        taskLog.info(
-          { taskType: task.type, approvalId },
-          "Task held for approval — amount exceeds APPROVAL_THRESHOLD"
-        );
-        const heldResult: AgentResult = {
-          success: false,
-          taskType: task.type,
-          pendingApproval: true,
-          approvalId,
-          correlationId,
-          error: `Task requires human approval (id: ${approvalId})`,
-        };
-        this.emit("task:held", heldResult);
-        saveResult({ ...heldResult, timestamp: new Date().toISOString() });
-        void dispatchWebhook(heldResult);
-        return heldResult;
-      }
-
-      let data: unknown;
     this.emit('task:started', { taskType: task.type, correlationId });
     const startMs = Date.now();
 

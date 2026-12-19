@@ -10,6 +10,7 @@ import { db } from './db/client';
 import { createLogger } from './utils/logger';
 import { initTelemetry, shutdownTelemetry } from './telemetry';
 import { configPromise } from './config';
+import { startRetentionJob } from './retention';
 import { startMppSessionSweeper, sweepExpiredChannels } from './payments/mpp_session';
 
 const log = createLogger('process');
@@ -17,6 +18,7 @@ const log = createLogger('process');
 let agent: PayFiAgent;
 let healthServer: any;
 let stopChannelSweeper: (() => void) | undefined;
+let stopRetentionJob: (() => void) | undefined;
 const HARD_KILL_MS = 10_000;
 // Leave headroom inside the hard-kill window for the remaining teardown steps.
 export const PENDING_TASKS_TIMEOUT_MS = 8_000;

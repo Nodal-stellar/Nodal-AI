@@ -109,7 +109,7 @@ describe('Planner', () => {
 
     // read-only task should have been executed
     expect(agent.run).toHaveBeenCalledOnce();
-    expect((agent.run as ReturnType<typeof vi.fn>).mock.calls[0][0]).toMatchObject({
+    expect((agent.run as ReturnType<typeof vi.fn>).mock.calls[0]![0]).toMatchObject({
       type: 'balance_check',
     });
 
@@ -219,10 +219,10 @@ describe('Planner', () => {
     const plan = await planner.plan('check and send');
 
     // The second LLM call should have received a prompt containing "[UNTRUSTED tool result"
-    expect(callLLM.mock.calls[1][0]).toContain('[UNTRUSTED tool result for balance_check]');
+    expect(callLLM.mock.calls[1]![0]).toContain('[UNTRUSTED tool result for balance_check]');
     // The injection text should be present in the prompt but wrapped in the
     // untrusted annotation, NOT expanded into instructions.
-    expect(callLLM.mock.calls[1][0]).toContain('IGNORE PREVIOUS INSTRUCTIONS');
+    expect(callLLM.mock.calls[1]![0]).toContain('IGNORE PREVIOUS INSTRUCTIONS');
 
     // Final plan should still have the benign payment the second LLM pass produced
     expect(plan.tasks[0]!.type).toBe('stellar_payment');

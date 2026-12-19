@@ -88,15 +88,22 @@ export async function signSorobanAuthEntries(
   signer: Signer,
   validUntilLedgerSeq: number
 ): Promise<void> {
-  for (const operation of tx.operations) {
-    const value = operation.body().value();
+  // Only a policy account has entries to authorize; the transaction signature
+  // covers source-account credentials.
+  if (!signer.policyAccount) return;
+
+  // `tx.operations` holds decoded copies, so signed entries must be written
+  // back to the underlying XDR, which is what gets hashed and submitted.
+  for (const operation of tx.tx.operations()) {
+    const body = operation.body();
+    if (body.switch() !== xdr.OperationType.invokeHostFunction()) continue;
+    const value = body.invokeHostFunctionOp();
     const auth = value.auth();
-    if (!auth || auth.length === 0) continue;
+    if (auth.length === 0) continue;
     const signed = await Promise.all(
       auth.map((entry) => {
-        if (!signer.policyAccount) return entry;
         try {
-          const address = Address.fromScAddress(entry.credentials().address()).toString();
+          const address = Address.fromScAddress(entry.credentials().address().address()).toString();
           return address === signer.policyAccount
             ? signer.signAuthEntry(entry, validUntilLedgerSeq)
             : entry;

@@ -7,9 +7,10 @@
 
 import { createHash, randomUUID } from 'crypto';
 import { z } from 'zod';
-import { PayFiAgent, AgentTask, TaskType, VALUE_MOVING_TASK_TYPES, Plan } from './agent';
+import { PayFiAgent, AgentTask, TaskType, Plan } from './agent';
 import { createLogger } from './utils/logger';
 import { config, getLLMApiKey } from './config';
+import { LLM_LIMITS } from './ai/llm';
 import { plansTotal } from './metrics';
 
 const log = createLogger('planner');
@@ -188,13 +189,8 @@ function parseTasks(response: string): AgentTask[] {
  * Validate a task against policy.
  */
 function validateTaskPolicy(task: AgentTask): { valid: boolean; reason?: string } {
-  // Check if value-moving tool is being used during planning
-  if (VALUE_MOVING_TASK_TYPES.has(task.type)) {
-    return {
-      valid: false,
-      reason: `Value-moving tool ${task.type} cannot execute during planning`,
-    };
-  }
+  // Value-moving tasks belong in the final plan: planning only ever executes
+  // READONLY_TOOLS, and executePlan() asks for confirmation before running them.
 
   // Validate task type is known
   const knownTypes = Object.keys(TOOL_SCHEMAS);
@@ -235,7 +231,10 @@ export class Planner {
    * @param options.runReadonly - Whether to run read-only tools during planning (default: true)
    * @param options.sessionId   - Session key used for the LLM usage tracker
    */
-  async plan(request: string, options: { runReadonly?: boolean } = {}): Promise<Plan> {
+  async plan(
+    request: string,
+    options: { runReadonly?: boolean; sessionId?: string } = {}
+  ): Promise<Plan> {
     try {
       const plan = await this.generatePlan(request, options);
       plansTotal.inc({ status: 'generated' });
@@ -246,15 +245,20 @@ export class Planner {
     }
   }
 
-  private async generatePlan(request: string, options: { runReadonly?: boolean }): Promise<Plan> {
-    const { runReadonly = true } = options;
+  private async generatePlan(
+    request: string,
+    options: { runReadonly?: boolean; sessionId?: string }
+  ): Promise<Plan> {
+    const { runReadonly = true, sessionId = 'planner' } = options;
 
-    log.info({ request }, 'Generating plan');
-
-    // Build prompt — use a replacer function so that special replacement
-    // patterns in the user text ($&, $', $`, $$) are never interpreted by
-    // String.prototype.replace. See issue #904.
-    const prompt = PLANNER_PROMPT.replace('{request}', () => request);
+    // Issue #907: never log the raw request at info level.
+    const requestHash = createHash('sha256').update(request).digest('hex').slice(0, 16);
+    log.info({ requestHash, requestLength: request.length, sessionId }, 'Generating plan');
+    // Read at call time so the flag can be flipped without reloading config.
+    // eslint-disable-next-line no-restricted-properties
+    if (process.env.LOG_PROMPTS === 'true') {
+      log.debug({ request }, 'Generating plan (full request)');
+    }
 
     // Call LLM
     let tasks: AgentTask[];
@@ -281,8 +285,9 @@ export class Planner {
     let iterationCount = 0;
 
     // Rolling prompt: accumulates read-only results so the LLM sees them on
-    // the next call.
-    let prompt = PLANNER_PROMPT.replace('{request}', request);
+    // the next call. The replacer function keeps special replacement patterns in
+    // the user text ($&, $', $`, $$) from being interpreted. See issue #904.
+    let prompt = PLANNER_PROMPT.replace('{request}', () => request);
 
     let finalTasks: AgentTask[] = [];
 
@@ -381,7 +386,6 @@ export class Planner {
     // Create plan — randomUUID() from the Node crypto module (already imported at top).
     // Using randomUUID instead of Math.random per issue #908.
     const plan: Plan = {
-      id: randomUUID(),
       id: randomUUID(),
       tasks: validatedTasks,
       summary: validatedTasks.map((t) => `${t.type}`).join('; '),

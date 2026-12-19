@@ -77,7 +77,7 @@ import {
   saveTrackedSpendingRecord,
 } from './persistence';
 import { getStorage } from './db/storage';
-import { toStroops, stroopsToString, STROOPS_PER_UNIT } from './utils/amount';
+import { toStroops, tryToStroops, stroopsToString, STROOPS_PER_UNIT } from './utils/amount';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -267,7 +267,7 @@ export class SpendingTracker {
    * @throws if the new cumulative total would exceed the applicable limit.
    */
   record(amountStr: string, assetKeyStr: string = defaultAssetKey()): void {
-    if (isNaN(Number(amountStr))) return; // let callers handle invalid input
+    if (tryToStroops(amountStr) === null) return; // let callers handle invalid input
     this.exclusive(() => {
       this.addEntry(amountStr, assetKeyStr, true);
     });

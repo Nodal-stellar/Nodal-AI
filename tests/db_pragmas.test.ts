@@ -26,7 +26,7 @@ vi.mock('../backend/config', () => ({
   config: { DB_PATH },
 }));
 
-import { getDb, closeDb } from '../backend/persistence';
+import { getDb, closeDb } from '../backend/db/sqlite';
 
 function cleanupDbFiles(): void {
   for (const suffix of ['', '-wal', '-shm']) {

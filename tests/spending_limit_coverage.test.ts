@@ -141,6 +141,12 @@ vi.mock('../backend/webhook', () => ({
 
 vi.mock('../backend/persistence', () => ({
   saveResult: vi.fn(),
+  appendAuditEntry: vi.fn(),
+  saveTrackedSpendingRecord: vi.fn(),
+  deleteTrackedSpendingRecord: vi.fn(),
+  clearSpendingRecords: vi.fn(),
+  pruneSpendingRecords: vi.fn(),
+  getSpendingRecordsSince: () => [],
 }));
 
 vi.mock('../backend/rpc_client', () => ({
@@ -158,6 +164,7 @@ vi.mock('../backend/rpc_client', () => ({
 vi.mock('../backend/config', () => ({
   config: {
     STELLAR_NETWORK: 'testnet',
+    APPROVAL_THRESHOLDS_MAP: new Map<string, string>(),
     PAYMENT_DESTINATION_POLICY: 'open',
     SPENDING_LIMITS_MAP: new Map<string, string>(),
     SPENDING_LIMITS_ALLOW_UNKNOWN: false,

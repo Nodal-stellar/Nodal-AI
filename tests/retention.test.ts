@@ -11,6 +11,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 vi.mock('../backend/config', () => ({
   config: {
+    STELLAR_NETWORK: 'testnet',
+    HORIZON_URL: 'https://horizon-testnet.stellar.org',
+    SOROBAN_RPC_URL: 'https://soroban-testnet.stellar.org',
     STORAGE_BACKEND: 'sqlite',
     DB_PATH: ':memory:',
     RETENTION_DAYS_RESULTS: 30,
@@ -116,7 +119,6 @@ describe('runRetention', () => {
       correlationId: 'corr-1',
       taskType: 'stellar_payment',
       txHash: 'a'.repeat(64),
-      envelopeHash: null,
       destination: 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5',
       asset: 'XLM',
       amount: '10',

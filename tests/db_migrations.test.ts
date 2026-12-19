@@ -29,6 +29,8 @@ const EXPECTED_TABLES = [
   'idempotency_keys',
   'mpp_sessions',
   'pending_approvals',
+  'plan_audit_log',
+  'plans',
   'schema_version',
   'spending_records',
   'trigger_events',

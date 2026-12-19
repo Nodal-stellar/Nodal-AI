@@ -4,14 +4,21 @@
  * TriggerManager validation and approval tests.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, type Mock } from 'vitest';
 import { TriggerManager } from '../backend/triggers';
 import { PayFiAgent, AgentTask } from '../backend/agent';
 import { config } from '../backend/config';
-import { _setDb, getDb, dbCleanup } from '../backend/persistence';
+import Database from 'better-sqlite3';
+import { _setDb, getDb } from '../backend/db/sqlite';
 import { alertTriggerFailed } from '../backend/alerts';
 import { ErrorType } from '../backend/errors';
 import { metricsRegistry, renderMetrics } from '../backend/metrics';
+
+const { logWarn } = vi.hoisted(() => ({ logWarn: vi.fn() }));
+vi.mock('../backend/utils/logger', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../backend/utils/logger')>()),
+  createLogger: () => ({ info: vi.fn(), warn: logWarn, error: vi.fn(), debug: vi.fn() }),
+}));
 
 // Mock config for tests
 vi.mock('../backend/config', () => ({
@@ -25,6 +32,7 @@ vi.mock('../backend/config', () => ({
 }));
 
 vi.mock('../backend/rpc_client', () => ({
+  resolveNetworkPassphrase: () => 'Test SDF Network ; September 2015',
   horizonServer: {
     payments: vi.fn().mockReturnValue({
       forAccount: vi.fn().mockReturnValue({
@@ -42,6 +50,11 @@ vi.mock('../backend/alerts', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../backend/alerts')>()),
   alertTriggerFailed: vi.fn(),
 }));
+
+/** Start each test from an empty, migrated database. */
+function dbCleanup(): void {
+  _setDb(new Database(':memory:'));
+}
 
 // Create a mock agent for testing
 function createMockAgent(): PayFiAgent {
@@ -233,24 +246,19 @@ describe('TriggerManager', () => {
         },
       };
 
-      const consoleWarn = vi.spyOn(console, 'warn');
-      consoleWarn.mockImplementation(() => {});
-
-      await manager.createTrigger({
+            await manager.createTrigger({
         source: 'payment',
         filter: { minAmount: '1' },
         task: paymentTask,
       });
 
-      expect(consoleWarn).toHaveBeenCalledWith(
+      expect(logWarn).toHaveBeenCalledWith(
         expect.objectContaining({
           triggerSource: 'payment',
           taskType: 'stellar_payment',
         }),
         'Value-moving trigger created — payments enabled',
       );
-
-      consoleWarn.mockRestore();
     });
   });
 
@@ -284,9 +292,10 @@ describe('TriggerManager', () => {
       });
 
       // The payment listener should fire the trigger
+      await manager.start();
       // Get the callback registered with startListening
-      const callback = (agent.startListening as vi.Mock).mock.calls[0][1];
-      await callback(challenge);
+      const callback = (agent.startListening as Mock).mock.calls[0]![1];
+      await callback(challenge, { transaction_hash: 'tx-1', paging_token: '1' });
 
       expect(agentRunSpy).toHaveBeenCalledWith(readTask);
 
@@ -329,8 +338,9 @@ describe('TriggerManager', () => {
         .mockResolvedValue({ success: false, taskType: 'stellar_payment' });
 
       // The payment listener should fire the trigger
-      const callback = (agent.startListening as vi.Mock).mock.calls[0][1];
-      await callback(challenge);
+      await manager.start();
+      const callback = (agent.startListening as Mock).mock.calls[0]![1];
+      await callback(challenge, { transaction_hash: 'tx-1', paging_token: '1' });
 
       // The trigger should call agent.run, and agent should return a pending approval result
       expect(agentRunSpy).toHaveBeenCalledWith(paymentTask);

@@ -49,6 +49,11 @@ vi.mock('../backend/telemetry', () => ({
 
 vi.mock('../backend/config', () => ({
   configPromise: Promise.resolve({}),
+  config: {
+    STELLAR_NETWORK: 'testnet',
+    HORIZON_URL: 'https://horizon-testnet.stellar.org',
+    SOROBAN_RPC_URL: 'https://soroban-testnet.stellar.org',
+  },
 }));
 
 vi.mock('../backend/payments/mpp_session', () => ({

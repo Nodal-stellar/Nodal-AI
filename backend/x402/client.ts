@@ -88,7 +88,7 @@ import { x402PaymentsTotal } from '../metrics';
 import { fromStroops, toStroops, tryToStroops } from '../utils/amount';
 import { toCaip2 } from '../network';
 import { assetKeyForPaymentAsset, spendingTracker } from '../spending_tracker';
-import { PolicyViolationError } from '../errors';
+import { PolicyViolationError, RpcUnavailableError } from '../errors';
 import type { Signer } from '../signer';
 import { resolveNetworkPassphrase, sorobanServer } from '../rpc_client';
 
@@ -194,53 +194,6 @@ function atomicAmountToStroops(amount: string): bigint {
 }
 
 /**
- * Map the SAC contract address a requirement pays in (`req.asset`) back to the
- * spending tracker's canonical asset key (`CODE:ISSUER` or `XLM`), so per-asset
- * SPENDING_LIMITS apply to the asset actually paid. The default x402 asset and
- * every `X402_ALLOWED_ASSETS` entry are recognised; anything else is keyed by
- * the contract address itself, which SPENDING_LIMITS_ALLOW_UNKNOWN then governs.
- */
-function assetKeyForRequirement(asset: string): string {
-  if (asset === config.X402_ASSET_CONTRACT) {
-    return assetKey(config.X402_ASSET_CODE, config.X402_ASSET_ISSUER);
-  }
-  if (asset.toUpperCase() === 'XLM') return 'XLM';
-  if (asset.includes(':')) {
-    const [code, issuer] = asset.split(':');
-    return assetKey(code!, issuer);
-  }
-
-  const networkPassphrase = {
-    testnet: Networks.TESTNET,
-    mainnet: Networks.PUBLIC,
-    futurenet: Networks.FUTURENET,
-  }[config.STELLAR_NETWORK];
-
-  if (config.X402_ALLOWED_ASSETS) {
-    for (const entry of config.X402_ALLOWED_ASSETS.split(',').map((s) => s.trim())) {
-      const [code, issuer] = entry.split(':');
-      const sac = entry === 'XLM' ? Asset.native() : new Asset(code!, issuer);
-      if (sac.contractId(networkPassphrase) === asset) {
-        return entry === 'XLM' ? 'XLM' : assetKey(code!, issuer);
-      }
-    }
-  }
-
-  return asset;
-}
-
-/**
- * Convert a PaymentRequirements amount to stroops. In x402 v2 `amount` is in
- * the token's smallest unit; the payable assets are Stellar Asset Contracts
- * wrapping classic assets, which always use 7 decimals, so one atomic unit is
- * exactly one stroop (0.01 USDC is "100000").
- */
-function atomicAmountToStroops(amount: string): bigint {
-  if (!/^\d+$/.test(amount)) throw new Error(`x402 v2: invalid payment amount "${amount}"`);
-  return BigInt(amount);
-}
-
-/**
  * Guard the amount from a PaymentRequirements against AGENT_SPENDING_LIMIT and
  * the mainnet hard cap. Throws with a clear message if either is exceeded.
  */
@@ -269,30 +222,6 @@ function assertAmountWithinLimits(stroops: bigint): void {
  * Guard the `payTo` address against PAYMENT_DESTINATION_POLICY.
  * Mirrors the same logic used by StellarPaymentTool / agent.ts.
  */
-/**
- * Convert a PaymentRequirements amount to stroops. In x402 v2 `amount` is in
- * the token's smallest unit; the payable assets are Stellar Asset Contracts
- * wrapping classic assets, which always use 7 decimals, so one atomic unit is
- * exactly one stroop (0.01 USDC is "100000").
- */
-function atomicAmountToStroops(amount: string): bigint {
-  if (!/^\d+$/.test(amount)) throw new Error(`x402 v2: invalid payment amount "${amount}"`);
-  return BigInt(amount);
-}
-
-/**
- * Refuses a resource URL whose hostname is not in `ALLOWED_X402_ORIGINS`.
- * Unset (default) means any origin is allowed.
- */
-function assertOriginAllowed(url: URL): void {
-  if (!config.ALLOWED_X402_ORIGINS) return;
-
-  const allowedOrigins = new Set(config.ALLOWED_X402_ORIGINS.split(',').map((o) => o.trim()));
-  if (!allowedOrigins.has(url.hostname)) {
-    throw new Error(`x402 v2: untrusted resource origin: ${url.hostname}`);
-  }
-}
-
 function assertPayToAllowed(payTo: string, selfAddress: string): void {
   if (payTo === selfAddress) {
     throw new Error("x402 v2: payTo cannot be the agent's own address");
@@ -443,6 +372,12 @@ export interface X402FetchResult {
   settlement?: SettleResponse | undefined;
 }
 
+/** Per-call options for `X402FetchClient.fetch()`. */
+export interface X402FetchOptions {
+  /** Refuse to pay more than this decimal amount, whatever the agent's limits. */
+  maxAmount?: string;
+}
+
 /**
  * x402 v2 buyer client.
  *
@@ -499,9 +434,14 @@ export class X402FetchClient {
    * @param init - Optional RequestInit forwarded to both the probe and paid requests.
    *   Bodies should be string, Buffer or FormData; a `ReadableStream` body is
    *   buffered (up to 1 MiB) so the paid retry can resend it.
+   * @param options - Per-call limits.
    * @returns The final response and optional settlement details.
    */
-  async fetch(url: string | URL, init?: RequestInit): Promise<X402FetchResult> {
+  async fetch(
+    url: string | URL,
+    init?: RequestInit,
+    options: X402FetchOptions = {}
+  ): Promise<X402FetchResult> {
     const urlStr = url instanceof URL ? url.toString() : url;
     const replayInit = await toReplayableInit(init);
 
@@ -547,11 +487,16 @@ export class X402FetchClient {
     // ── 4. Pre-payment guards (before reserving or signing) ──────────────────
     const amountStroops = atomicAmountToStroops(chosen.amount);
     assertAmountWithinLimits(amountStroops);
+    if (options.maxAmount !== undefined && amountStroops > toStroops(options.maxAmount)) {
+      throw new PolicyViolationError(
+        `x402 v2: price ${fromStroops(amountStroops)} exceeds this call's maximum of ${options.maxAmount}`
+      );
+    }
     assertPayToAllowed(chosen.payTo, this.agentAddress);
 
     // ── 5. Reserve spend ─────────────────────────────────────────────────────
     const reservationId = spendingTracker.reserve(
-      chosen.amount,
+      fromStroops(amountStroops),
       assetKeyForPaymentAsset(chosen.asset)
     );
 

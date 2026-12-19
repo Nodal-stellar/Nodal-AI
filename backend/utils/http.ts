@@ -108,7 +108,7 @@ export async function tracedHttpCall<T>(
 function withTraceHeaders(
   headers: RequestInit['headers'],
   extra: Record<string, string>
-): RequestInit['headers'] {
+): NonNullable<RequestInit['headers']> {
   if (headers instanceof Headers) {
     const merged = new Headers(headers);
     for (const [key, value] of Object.entries(extra)) merged.set(key, value);

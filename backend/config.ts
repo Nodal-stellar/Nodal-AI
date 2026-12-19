@@ -267,6 +267,48 @@ export const EnvSchema = z.object({
   // How long a pending approval waits for a decision before it expires.
   APPROVAL_TTL_MS: z.coerce.number().int().min(1_000).default(3_600_000),
 
+  /**
+   * Named approver credentials (#954): 'name:sha256hex,...' — each approver
+   * gets their own token, distinct from ADMIN_API_TOKEN, so the audit trail
+   * can say who decided and (optionally) require several of them to agree.
+   * The token itself is never stored, only its SHA-256 hex digest.
+   */
+  APPROVER_TOKENS: z
+    .string()
+    .optional()
+    .refine(
+      (val) => {
+        if (!val) return true;
+        const hashRe = /^[0-9a-f]{64}$/i;
+        for (const entry of val.split(',')) {
+          const parts = entry.trim().split(':');
+          if (parts.length !== 2) return false;
+          const [name, hash] = parts as [string, string];
+          if (!name || !hashRe.test(hash)) return false;
+        }
+        return true;
+      },
+      {
+        message:
+          "APPROVER_TOKENS must be a comma-separated list of 'name:sha256hex', " +
+          "e.g. 'alice:9f86d0...,bob:2c26b4...'",
+      }
+    ),
+  /**
+   * Above this amount, an approval needs APPROVAL_MIN_APPROVERS distinct
+   * approvers to agree before it executes (#954). Unset = single-approver
+   * mode for every amount, regardless of APPROVAL_THRESHOLD(S).
+   */
+  APPROVAL_MULTI_APPROVER_THRESHOLD: z
+    .string()
+    .regex(
+      /^(?!0+(\.0+)?$)\d+(\.\d{1,7})?$/,
+      "APPROVAL_MULTI_APPROVER_THRESHOLD must be a positive decimal (e.g. '5000')"
+    )
+    .optional(),
+  // Distinct approvers required above APPROVAL_MULTI_APPROVER_THRESHOLD.
+  APPROVAL_MIN_APPROVERS: z.coerce.number().int().min(2).default(2),
+
   // How often the MPP channel sweeper marks timed-out channels Expired and
   // releases their spending reservations. Defaults to 60,000 (1 minute).
   MPP_SESSION_SWEEP_INTERVAL_MS: z.coerce.number().int().min(1_000).default(60_000),
@@ -361,19 +403,6 @@ export const EnvSchema = z.object({
   // Health check HTTP server
   HEALTH_PORT: z.coerce.number().int().min(1).max(65535).default(3000),
 
-  /**
-   * Payments above this amount (in the agent's asset) are held for human
-   * approval before execution rather than submitted immediately.
-   * "0" disables the threshold (all tasks execute immediately).
-   * Defaults to "0" (threshold disabled).
-   */
-  APPROVAL_THRESHOLD: z
-    .string()
-    .regex(
-      /^\d+(\.\d{1,7})?$/,
-      "APPROVAL_THRESHOLD must be a non-negative decimal (e.g. '50' or '0')"
-    )
-    .default("0"),
   // Nano node RPC endpoint used by NanoPaymentTool.
   NANO_RPC_URL: z.string().url().default('http://127.0.0.1:7076'),
   // Operator-controlled exception for bypassing Nano recipient prechecks.
@@ -692,6 +721,23 @@ export interface AgentConfig {
   readonly APPROVAL_TTL_MS: number;
 
   /**
+   * Parsed form of APPROVER_TOKENS (#954): approver name to the SHA-256 hex
+   * digest of their token. Empty when APPROVER_TOKENS is unset — approval
+   * decisions are then only attributed to "admin" (the shared API token).
+   */
+  readonly APPROVER_TOKENS_MAP: ReadonlyMap<string, string>;
+
+  /**
+   * Above this amount, an approval needs APPROVAL_MIN_APPROVERS distinct
+   * approvers before it executes (#954). Optional — unset keeps the
+   * single-approver behaviour for every amount.
+   */
+  readonly APPROVAL_MULTI_APPROVER_THRESHOLD?: string | undefined;
+
+  /** Distinct approvers required above APPROVAL_MULTI_APPROVER_THRESHOLD. Defaults to 2. */
+  readonly APPROVAL_MIN_APPROVERS: number;
+
+  /**
    * MPP channel sweep interval in milliseconds. The sweeper marks channels
    * past their `timeoutAt` as `Expired` and releases their reservations.
    * Defaults to 60,000 (1 minute).
@@ -1003,11 +1049,6 @@ export interface AgentConfig {
   readonly WEBHOOK_URL?: string | undefined;
   readonly WEBHOOK_SECRET?: string | undefined;
   /**
-   * Payments above this amount are held for human approval before execution.
-   * "0" means threshold is disabled — all tasks execute immediately.
-   * Defaults to "0".
-   */
-  readonly APPROVAL_THRESHOLD: string;
    * Bearer token required by the HTTP API. Separate from WEBHOOK_SECRET so
    * leaking one does not compromise the other. When unset WEBHOOK_SECRET is
    * accepted in its place (deprecated).
@@ -1143,7 +1184,7 @@ function parseConfigAndDerive(
         `  • SOROBAN_RPC_URL: must use HTTPS on mainnet (got: ${raw.SOROBAN_RPC_URL})`
       );
     }
-    if (!raw.NANO_RPC_URL.startsWith('https://')) {
+    if (raw.NANO_ENABLED && !raw.NANO_RPC_URL.startsWith('https://')) {
       httpsErrors.push(`  • NANO_RPC_URL: must use HTTPS on mainnet (got: ${raw.NANO_RPC_URL})`);
     }
     if (httpsErrors.length > 0) {

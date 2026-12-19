@@ -25,7 +25,6 @@ function makeEntry(overrides: Partial<AuditEntry> = {}): AuditEntry {
     correlationId: 'corr-1',
     taskType: 'stellar_payment',
     txHash: 'a'.repeat(64),
-    envelopeHash: null,
     destination: DEST,
     asset: 'XLM',
     amount: '10',
@@ -61,7 +60,7 @@ describe('audit log — append', () => {
     const base = computeAuditHash(AUDIT_GENESIS_HASH, makeEntry());
 
     expect(computeAuditHash(AUDIT_GENESIS_HASH, makeEntry({ amount: '10.1' }))).not.toBe(base);
-    expect(computeAuditHash(AUDIT_GENESIS_HASH, makeEntry({ destination: null }))).not.toBe(base);
+    expect(computeAuditHash(AUDIT_GENESIS_HASH, makeEntry({ destination: '' }))).not.toBe(base);
     expect(computeAuditHash('f'.repeat(64), makeEntry())).not.toBe(base);
   });
 });

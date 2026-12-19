@@ -1,0 +1,16 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "Nodal AI",
+  "description": "TypeScript agent kit for autonomous payments on Stellar: x402, MPP, Soroban, MCP, spending limits and approvals.",
+  "folders": ["docs/guide", "docs/tutorials", "docs/reference", "docs/design"],
+  "excludeFolders": ["node_modules", "dist", "contracts", "tests", "docs/public", "docs/.vitepress"],
+  "excludeFiles": ["CHANGELOG.md", "CODE_OF_CONDUCT.md"],
+  "rules": [
+    "Develop on testnet: set STELLAR_NETWORK=testnet.",
+    "Never put a Stellar secret key in code, prompts or task payloads; set AGENT_SECRET_KEY in the environment.",
+    "Amounts are decimal strings such as \"10.5\", never floating-point numbers.",
+    "Non-native assets need both assetCode and assetIssuer.",
+    "agent.run() returns a result instead of throwing for failed tasks: check result.success and result.errorType.",
+    "errorType PENDING_APPROVAL means the payment is waiting for a person. Do not retry it."
+  ]
+}

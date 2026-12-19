@@ -16,6 +16,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { PayFiAgent, spendingTracker, type AgentTask, type AgentResult } from '../../backend/agent';
 import * as rpcClient from '../../backend/rpc_client';
 import type { MockHorizonServer } from '../fixtures/MockHorizonServer';
+import { expectLoggedError } from '../helpers/expectLoggedError';
 import { applyConditions, reset as resetNetworkConditions } from '../helpers/MockNetworkConditions';
 
 // ─── Shared MockHorizonServer fixture ────────────────────────────────────────
@@ -34,6 +35,7 @@ vi.mock('../../backend/config', () => {
   return {
     config: {
       STELLAR_NETWORK: 'testnet',
+      APPROVAL_THRESHOLDS_MAP: new Map<string, string>(),
       HORIZON_URL: 'https://horizon-testnet.stellar.org',
       SOROBAN_RPC_URL: 'https://soroban-testnet.stellar.org',
       AGENT_PUBLIC_KEY: 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5',
@@ -53,6 +55,9 @@ vi.mock('../../backend/config', () => {
 });
 
 describe('Orchestrator Concurrency & Chaos Suite (#829)', () => {
+  // Injected RPC failures are logged by run().
+  beforeEach(() => expectLoggedError(/^Task failed$/));
+
   let agent: PayFiAgent;
   let txCounter = 0;
   const DEST = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';

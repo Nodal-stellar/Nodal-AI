@@ -12,8 +12,10 @@
  *   - Request bodies are limited to MCP_MAX_BODY_BYTES (default 1 MiB).
  */
 
-import { PayFiAgent } from '../agent';
+import { PayFiAgent, type AgentTask } from '../agent';
 import { config } from '../config';
+import { ErrorType } from '../errors';
+import { generatePlanSummary } from '../executor';
 import { createLogger } from '../utils/logger';
 import { mcpCallsTotal } from '../metrics';
 import { createHash, timingSafeEqual } from 'crypto';
@@ -141,14 +143,59 @@ export async function handleRequest(agent: PayFiAgent, request: MCPRequest): Pro
           };
         }
 
+        const paymentMode = getPaymentMode();
+        if (
+          tool.valueMoving &&
+          paymentMode === 'direct' &&
+          config.STELLAR_NETWORK === 'mainnet' &&
+          // eslint-disable-next-line no-restricted-properties
+          process.env.MCP_FORCE_DIRECT_PAYMENTS !== 'true'
+        ) {
+          mcpCallsTotal.inc({ tool: toolName, result: 'failure' });
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: -32000,
+              message:
+                'MCP_PAYMENT_MODE=direct is refused on mainnet unless MCP_FORCE_DIRECT_PAYMENTS=true',
+            },
+          };
+        }
+
+        const task: AgentTask = {
+          type: toolName,
+          payload: args,
+          ...(tool.valueMoving && paymentMode === 'approve' ? { requireApproval: true } : {}),
+        };
         let result: Awaited<ReturnType<PayFiAgent['run']>>;
         try {
-          result = await agent.run({ type: toolName, payload: args });
+          result = await agent.run(task);
         } catch (err) {
           mcpCallsTotal.inc({ tool: toolName, result: 'error' });
           throw err;
         }
         mcpCallsTotal.inc({ tool: toolName, result: result.success ? 'success' : 'failure' });
+
+        if (result.errorType === ErrorType.PendingApproval) {
+          // Nothing moved: return the approval id and a deterministic summary
+          // so a human can review and approve it.
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    ...(result.data as object),
+                    summary: generatePlanSummary([task]),
+                  }),
+                },
+              ],
+            },
+          };
+        }
 
         if (!result.success) {
           return {

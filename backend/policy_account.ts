@@ -37,6 +37,7 @@ export async function getOnChainPolicy(): Promise<OnChainPolicy | null> {
     .build();
   const result = await simulateSorobanTx(tx);
   if (rpc.Api.isSimulationError(result)) throw new Error(`Policy query failed: ${result.error ?? 'simulation error'}`);
+  if (!result.result) throw new Error('Policy query failed: simulation returned no result');
   return nativePolicy(scValToNative(result.result.retval));
 }
 

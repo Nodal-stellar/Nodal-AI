@@ -21,6 +21,7 @@ vi.mock('../backend/config', () => ({
     X402_FACILITATOR_API_KEY: undefined,
     X402_ASSET_CODE: 'USDC',
     X402_ASSET_ISSUER: 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN',
+    X402_ASSET_CONTRACT: 'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA',
   },
 }));
 
@@ -77,7 +78,7 @@ vi.mock('@x402/core/server', async (importOriginal) => {
 
 const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
 const DEFAULT_PAY_TO = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
-/** USDC Stellar Asset Contract on testnet (the scheme's default USDC asset). */
+/** USDC Stellar Asset Contract on testnet (X402_ASSET_CONTRACT in the mocked config). */
 const USDC_TESTNET_SAC = 'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA';
 
 let server: http.Server | undefined;

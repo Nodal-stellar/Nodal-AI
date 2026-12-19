@@ -118,7 +118,9 @@ describe('VaultTransitSigner', () => {
     await signer.publicKey();
     await signer.publicKey();
 
-    expect(axios.get).toHaveBeenCalledTimes(1);
+    // Other GETs (the token lookup-self) are not key lookups.
+    const keyLookups = vi.mocked(axios.get).mock.calls.filter(([url]) => url.includes('/keys/'));
+    expect(keyLookups).toHaveLength(1);
   });
 
   it('signs a transaction hash through Vault and attaches a valid signature', async () => {

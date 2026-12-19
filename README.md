@@ -6,7 +6,7 @@
 
 ---
 
-> **Using an AI coding assistant?** Point it at [llms.txt](https://nodal-stellar.github.io/Nodal-AI/llms.txt) or [llms-full.txt](https://nodal-stellar.github.io/Nodal-AI/llms-full.txt).
+> **Using an AI coding assistant?** Point it at [llms.txt](https://nodal-stellar.github.io/Nodal-AI/llms.txt) or [llms-full.txt](https://nodal-stellar.github.io/Nodal-AI/llms-full.txt), or see [Use with AI assistants](./docs/guide/ai-assistants.md) for Context7.
 
 ## Why Nodal AI?
 
@@ -226,6 +226,16 @@ Schema changes are numbered SQL files in [`backend/db/migrations/`](./backend/db
 ```bash
 npm run db:prune
 ```
+
+### Playground
+
+Type a goal, approve the plan and watch the transaction land on testnet, with throwaway accounts:
+
+```bash
+cd apps/playground && npm install && npm start
+```
+
+See [`apps/playground/README.md`](./apps/playground/README.md).
 
 ### Visual Dashboard
 
