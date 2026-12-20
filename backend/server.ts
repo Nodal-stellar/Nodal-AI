@@ -38,6 +38,8 @@ import { db } from "./db/client";
 import { handleError } from "./middleware/error_handler";
 import { createLogger } from "./utils/logger";
 import { approvalStore } from "./approval_store";
+import { handleIdentityRequest, isIdentityRequest } from "./identity/identityApi";
+import { createAgentSigner } from "./signer";
 import type { PayFiAgent } from "./agent";
 
 const log = createLogger("health-server");
@@ -389,6 +391,12 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
         'Content-Length': Buffer.byteLength(body),
       });
       res.end(body);
+      return;
+    }
+
+    // ── GET /.well-known/nodal-agent.{json,toml}: public agent identity (#1155) ──
+    if (isIdentityRequest(req)) {
+      handleIdentityRequest(req, res, createAgentSigner());
       return;
     }
 
