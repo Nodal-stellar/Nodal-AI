@@ -31,6 +31,7 @@ import { isThrottled, handleRateLimitResponse, withBackoffGuard } from './networ
 export { withBackoffGuard } from './network';
 import { withSpan } from './telemetry';
 import { emitTaskEvent } from './events';
+import { recordOrReplay } from './replay';
 import { alertBreakerOpen } from './alerts';
 
 const log = createLogger('rpc-client');
@@ -237,7 +238,7 @@ export async function withRetry<T>(
           if (isThrottled()) {
             throw new RateLimitError(30);
           }
-          return await fn();
+          return await recordOrReplay(fn);
         } catch (err) {
           // Detect 429 from Horizon/Soroban responses
           if (err instanceof Error && err.message.includes('429')) {

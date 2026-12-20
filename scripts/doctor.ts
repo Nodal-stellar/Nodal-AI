@@ -11,6 +11,7 @@
 
 import { execSync } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
+import { reportMainnetChecks, runMainnetChecks } from './mainnetChecks';
 
 interface CheckResult {
   name: string;
@@ -248,6 +249,11 @@ function printResult(result: CheckResult): void {
 }
 
 function main(): void {
+  // `--mainnet`: readiness checks against the current environment, before going live.
+  if (process.argv.includes('--mainnet')) {
+    process.exit(reportMainnetChecks(runMainnetChecks(process.env)));
+  }
+
   console.log('Nodal AI — Prerequisites Check\n');
 
   const checks: CheckResult[] = [

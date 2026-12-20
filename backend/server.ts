@@ -57,6 +57,7 @@ import { pauseAgent, resumeAgent, isPaused } from './kill_switch';
 import { assetKey as makeAssetKey } from './spending_tracker';
 import { stroopsToString } from './utils/amount';
 import { getOnChainPolicy } from './policy_account';
+import { handleSponsorRoute } from './sponsorRoutes';
 
 const log = createLogger('health-server');
 
@@ -303,6 +304,9 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
     // ── CORS preflight (#966) ─────────────────────────────────────────────
     // Applied before any route so every path answers OPTIONS the same way.
     if (applyCors(req, res)) return;
+
+    // ── Fee sponsorship (sponsorRoutes.ts) ─────────────────────────────────
+    if (handleSponsorRoute(req, res, { isAdmin: isAuthenticated, readJsonBody })) return;
 
     // ── GET /health ────────────────────────────────────────────────────────
     if (req.method === 'GET' && isPath(req, HEALTH_PATH)) {

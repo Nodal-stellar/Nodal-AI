@@ -1,0 +1,8 @@
+{
+  "name": "nodal-tool-echo",
+  "version": "0.1.0",
+  "description": "Sample Nodal plugin: echoes a message. Template for your own nodal-tool-* package.",
+  "main": "index.js",
+  "license": "MIT",
+  "peerDependencies": { "zod": "^3 || ^4" }
+}
