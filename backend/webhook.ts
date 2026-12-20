@@ -14,6 +14,7 @@ import axios from 'axios';
 import { config } from './config';
 import { AgentResult } from './agent';
 import { createLogger } from './utils/logger';
+import { tracedHttpCall } from './utils/http';
 import { handleRateLimitResponse } from './network';
 import { webhookFailuresTotal } from './metrics';
 
@@ -125,7 +126,8 @@ export async function dispatchWebhook(
   result: AgentResult | AgentStateEvent | ChannelExpiredEvent,
   options?: WebhookDispatchOptions
 ): Promise<void> {
-  if (!config.WEBHOOK_URL) return;
+  const webhookUrl = config.WEBHOOK_URL;
+  if (!webhookUrl) return;
 
   const taskType = 'event' in result ? result.event : result.taskType;
 
@@ -150,7 +152,13 @@ export async function dispatchWebhook(
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const response = await axios.post(config.WEBHOOK_URL, body, { headers });
+      const response = await tracedHttpCall(
+        'POST',
+        webhookUrl,
+        (traceHeaders) =>
+          axios.post(webhookUrl, body, { headers: { ...headers, ...traceHeaders } }),
+        (res) => res?.status
+      );
       const status = response?.status;
       if (status !== undefined && (status < 200 || status >= 300)) {
         const error = Object.assign(new Error(`Webhook responded with status ${status}`), {

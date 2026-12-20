@@ -193,5 +193,17 @@ describe('NanoPaymentTool — Feeless settlement rail (#715)', () => {
       ).rejects.toThrow(/Nano recipient precheck failed/);
       expect(axios.post).toHaveBeenCalledTimes(1);
     });
+
+    it('refuses to run on mainnet because the receipt is simulated (#1016)', async () => {
+      nanoConfig.STELLAR_NETWORK = 'mainnet';
+      try {
+        await expect(
+          tool.execute({ recipient: VALID_NANO_ADDR, amountRaw: SUB_CENT_RAW })
+        ).rejects.toThrow(/not supported on mainnet/);
+        expect(axios.post).not.toHaveBeenCalled();
+      } finally {
+        nanoConfig.STELLAR_NETWORK = 'testnet';
+      }
+    });
   });
 });

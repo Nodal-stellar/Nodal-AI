@@ -15,6 +15,7 @@
 import { PayFiAgent } from '../agent';
 import { config } from '../config';
 import { createLogger } from '../utils/logger';
+import { mcpCallsTotal } from '../metrics';
 import { createHash, timingSafeEqual } from 'crypto';
 
 const log = createLogger('mcp');
@@ -131,6 +132,8 @@ export async function handleRequest(agent: PayFiAgent, request: MCPRequest): Pro
         const tool = tools.find((t) => t.name === toolName);
 
         if (!tool) {
+          // Unknown names are not used as a label, to keep cardinality bounded.
+          mcpCallsTotal.inc({ tool: 'unknown', result: 'not_found' });
           return {
             jsonrpc: '2.0',
             id,
@@ -138,7 +141,14 @@ export async function handleRequest(agent: PayFiAgent, request: MCPRequest): Pro
           };
         }
 
-        const result = await agent.run({ type: toolName, payload: args });
+        let result: Awaited<ReturnType<PayFiAgent['run']>>;
+        try {
+          result = await agent.run({ type: toolName, payload: args });
+        } catch (err) {
+          mcpCallsTotal.inc({ tool: toolName, result: 'error' });
+          throw err;
+        }
+        mcpCallsTotal.inc({ tool: toolName, result: result.success ? 'success' : 'failure' });
 
         if (!result.success) {
           return {

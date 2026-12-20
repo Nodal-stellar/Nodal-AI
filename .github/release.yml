@@ -1,0 +1,55 @@
+# Release-notes configuration (#1182).
+#
+# Read by GitHub's "Generate release notes" API, which the tag-triggered
+# Release workflow calls through `generate_release_notes: true`. Every
+# merged PR is listed under the first category whose label it carries,
+# credited to its author (@login), and GitHub appends a "New Contributors"
+# section naming each first-time contributor and their first PR.
+#
+# Labels below already exist in the repo; unlabelled PRs land in "Other".
+
+changelog:
+  exclude:
+    labels:
+      - duplicate
+      - invalid
+      - wontfix
+  categories:
+    - title: Security
+      labels:
+        - security
+    - title: Features
+      labels:
+        - enhancement
+    - title: Bug fixes
+      labels:
+        - bug
+        - stability
+        - error-handling
+    - title: Smart contracts
+      labels:
+        - contracts
+        - smart-contracts
+    - title: Performance
+      labels:
+        - performance
+    - title: Documentation
+      labels:
+        - documentation
+    - title: Tests
+      labels:
+        - testing
+    - title: CI, tooling and developer experience
+      labels:
+        - ci
+        - ci-cd
+        - tooling
+        - dx
+        - developer-experience
+        - github_actions
+    - title: Dependencies
+      labels:
+        - dependencies
+    - title: Other changes
+      labels:
+        - "*"

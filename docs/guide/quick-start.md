@@ -1,22 +1,23 @@
+---
+description: "Create your first Nodal AI agent and run the MCP server."
+---
+
 # Quick Start
+
+Create an agent and run a read-only task. Set up `.env` first, as described in [Agent Configuration](./agent-config.md).
 
 ## Create Your First Agent
 
 ```typescript
-import { Agent } from './backend/agent';
-import { createBuiltinTools } from './backend/tools/builtin';
+import { PayFiAgent } from './backend/agent';
 
-// Initialize the agent with configuration
-const agent = new Agent({
-  // Your agent configuration
-});
+// Configuration is read from the environment (.env); built-in tools are registered for you
+const agent = new PayFiAgent();
 
-// Register tools
-const tools = createBuiltinTools();
-agent.registerTools(tools);
+const result = await agent.run({ type: 'account_info', payload: {} });
+console.log(result.success ? result.data : result.error);
 
-// Start the agent
-await agent.start();
+agent.destroy();
 ```
 
 ## Run the MCP Server

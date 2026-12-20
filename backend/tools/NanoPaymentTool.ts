@@ -136,6 +136,13 @@ export class NanoPaymentTool {
    * Execute a feeless Nano payment.
    */
   async execute(rawInput: unknown): Promise<NanoPaymentResult> {
+    // The receipt is simulated (no signed block), so it must never run on mainnet.
+    if (config.STELLAR_NETWORK === 'mainnet') {
+      throw new ValidationError(
+        'Nano payments are simulated and are not supported on mainnet. ' +
+          'Set STELLAR_NETWORK=testnet or futurenet.'
+      );
+    }
     // Secrets must not travel through planners, MCP, webhooks or persistence.
     if (rawInput && typeof rawInput === 'object' && 'senderSeed' in rawInput) {
       throw new ValidationError(

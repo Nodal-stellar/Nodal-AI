@@ -45,6 +45,12 @@ import {
   DiscordNotifier,
   WebhookNotifier,
   EmailNotifier,
+  AlertRateLimiter,
+  operatorAlertLimiter,
+  alertAgentPaused,
+  alertAgentResumed,
+  alertApprovalPending,
+  alertTriggerFailed,
 } from '../backend/alerts';
 import { SpendingTracker } from '../backend/spending_tracker';
 
@@ -279,5 +285,107 @@ describe('notifier delivery', () => {
       subject: '[Nodal AI] WARNING: spending_threshold',
       text: expect.stringContaining('Approaching spending limit'),
     });
+  });
+});
+
+describe('operator event alerts (#1019)', () => {
+  beforeEach(() => {
+    operatorAlertLimiter.reset();
+  });
+
+  it('raises one agent_paused alert per pause, with the reason', async () => {
+    const event = alertAgentPaused('incident #42');
+    await flush();
+
+    expect(received).toHaveLength(1);
+    expect(received[0]).toBe(event);
+    expect(received[0]).toMatchObject({
+      type: 'agent_paused',
+      severity: 'critical',
+      details: { reason: 'incident #42' },
+    });
+  });
+
+  it('raises one agent_resumed alert per resume', async () => {
+    alertAgentResumed();
+    await flush();
+
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({ type: 'agent_resumed', severity: 'warning', details: {} });
+  });
+
+  it('raises one approval_pending alert per held payment', async () => {
+    alertApprovalPending({
+      approvalId: 'appr-1',
+      taskType: 'stellar_payment',
+      amount: '600',
+      expiresAt: '2026-01-01T00:15:00.000Z',
+    });
+    alertApprovalPending({
+      approvalId: 'appr-2',
+      taskType: 'stellar_payment',
+      amount: '700',
+      expiresAt: '2026-01-01T00:16:00.000Z',
+    });
+    await flush();
+
+    expect(received.map((e) => [e.type, e.details.approvalId])).toEqual([
+      ['approval_pending', 'appr-1'],
+      ['approval_pending', 'appr-2'],
+    ]);
+    expect(received[0]!.message).toContain('stellar_payment of 600');
+  });
+
+  it('raises one trigger_failed alert per failed trigger run', async () => {
+    alertTriggerFailed({
+      triggerId: 'trig_1',
+      source: 'payment',
+      taskType: 'stellar_payment',
+      error: 'op_underfunded',
+    });
+    await flush();
+
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({
+      type: 'trigger_failed',
+      severity: 'critical',
+      details: { triggerId: 'trig_1', source: 'payment', error: 'op_underfunded' },
+    });
+  });
+
+  it('rate limits each alert type and drops the excess', async () => {
+    for (let i = 0; i < 12; i++) alertAgentPaused();
+    alertAgentResumed();
+    await flush();
+
+    // Default ALERT_RATE_LIMIT_MAX is 10 per window; resume has its own budget.
+    expect(received.filter((e) => e.type === 'agent_paused')).toHaveLength(10);
+    expect(received.filter((e) => e.type === 'agent_resumed')).toHaveLength(1);
+    expect(alertAgentPaused()).toBeNull();
+  });
+
+  it('rate limits trigger failures per trigger', async () => {
+    const fail = (triggerId: string) =>
+      alertTriggerFailed({ triggerId, source: 'payment', taskType: 'friendbot', error: 'boom' });
+    for (let i = 0; i < 11; i++) fail('trig_noisy');
+    fail('trig_other');
+    await flush();
+
+    expect(received.filter((e) => e.details.triggerId === 'trig_noisy')).toHaveLength(10);
+    expect(received.filter((e) => e.details.triggerId === 'trig_other')).toHaveLength(1);
+  });
+});
+
+describe('AlertRateLimiter', () => {
+  it('allows `max` alerts per key within the window and re-opens after it', () => {
+    const limiter = new AlertRateLimiter(2, 1_000);
+
+    expect(limiter.allow('k', 0)).toBe(true);
+    expect(limiter.allow('k', 100)).toBe(true);
+    expect(limiter.allow('k', 200)).toBe(false);
+    expect(limiter.allow('other', 200)).toBe(true);
+    // The first alert ages out of the window at t=1000.
+    expect(limiter.allow('k', 1_001)).toBe(true);
+    expect(limiter.allow('k', 1_002)).toBe(false);
   });
 });

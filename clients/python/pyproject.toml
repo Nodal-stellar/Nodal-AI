@@ -10,8 +10,11 @@ readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [
-    { name = "Nodal AI Contributors", email = "contributors@nodal-ai.example.com" },
+    { name = "Nodal AI Contributors", email = "maintainers@nodal-ai.org" },
 ]
+repository = "https://github.com/Nodal-stellar/Nodal-AI"
+homepage = "https://github.com/Nodal-stellar/Nodal-AI"
+documentation = "https://github.com/Nodal-stellar/Nodal-AI/blob/main/clients/python/README.md"
 keywords = ["stellar", "payfi", "x402", "agent", "client", "langchain"]
 classifiers = [
     "Development Status :: 4 - Beta",

@@ -1,3 +1,7 @@
+---
+description: "Preview and confirm agent plans before they execute."
+---
+
 # Planning and Confirmation
 
 ::: warning Experimental

@@ -19,6 +19,7 @@ import { createAgentSigner, Signer } from '../signer';
 import { resolveNetworkPassphrase, sorobanServer, withRetry } from '../rpc_client';
 import { withBackoffGuard } from '../network';
 import { createLogger } from '../utils/logger';
+import { tracedFetch } from '../utils/http';
 import { stellarContractIdSchema, stellarPublicKeySchema } from '../utils/stellarSchemas';
 import { StellarTomlTool } from './StellarTomlTool';
 
@@ -239,7 +240,7 @@ export class StellarIdentityTool {
     const baseUrl = anchorUrl.replace(/\/$/, '');
     const url = `${baseUrl}/auth?account=${encodeURIComponent(publicKey)}`;
     const response = await withBackoffGuard(() =>
-      withRetry(() => fetch(url), config.MAX_RETRIES, config.RETRY_DELAY_MS)
+      withRetry(() => tracedFetch(url), config.MAX_RETRIES, config.RETRY_DELAY_MS)
     );
 
     if (!response.ok) {
@@ -272,7 +273,7 @@ export class StellarIdentityTool {
     const response = await withBackoffGuard(() =>
       withRetry(
         () =>
-          fetch(`${baseUrl}/auth`, {
+          tracedFetch(`${baseUrl}/auth`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ transaction: signedXdr }),
@@ -325,7 +326,7 @@ export class StellarIdentityTool {
     challengeUrl.searchParams.set('account', contractAccount);
     challengeUrl.searchParams.set('home_domain', homeDomain);
     const challengeResponse = await withBackoffGuard(() =>
-      withRetry(() => fetch(challengeUrl), config.MAX_RETRIES, config.RETRY_DELAY_MS)
+      withRetry(() => tracedFetch(challengeUrl), config.MAX_RETRIES, config.RETRY_DELAY_MS)
     );
     if (!challengeResponse.ok) {
       throw new Error(`SEP-0045 challenge request failed: HTTP ${challengeResponse.status}`);
@@ -362,7 +363,7 @@ export class StellarIdentityTool {
     const response = await withBackoffGuard(() =>
       withRetry(
         () =>
-          fetch(endpoint, {
+          tracedFetch(endpoint, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ authorization_entries: encodeAuthorizationEntries(signed) }),

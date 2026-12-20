@@ -1,3 +1,7 @@
+---
+description: "What Nodal AI is: a Stellar agent kit for autonomous payments with safety controls."
+---
+
 # Introduction
 
 Nodal AI is a modular, secure Stellar Agent Kit with PayFi / x402 support. It bridges the gap between AI reasoning and Stellar's high-speed, low-cost network.

@@ -3,7 +3,9 @@
  *
  * Verifies the hash chain of the `audit_log` table (#744). Recomputes every
  * row's hash from the genesis hash forward and exits non-zero on the first row
- * that was modified, removed, or reordered.
+ * that was modified, removed, or reordered. Signed transactions and decision
+ * entries (approvals, pause/resume, trigger fires, plan confirmations; #1022)
+ * share one chain and are all checked.
  *
  * Usage:
  *   npm run audit:verify                 # uses DB_PATH, default ./agent.db
@@ -12,7 +14,7 @@
 
 import Database from 'better-sqlite3';
 import * as dotenv from 'dotenv';
-import { verifyAuditChain } from '../backend/persistence';
+import { getAuditLog, verifyAuditChain } from '../backend/persistence';
 
 dotenv.config();
 
@@ -22,7 +24,16 @@ const db = new Database(dbPath, { readonly: true, fileMustExist: true });
 try {
   const result = verifyAuditChain(db);
   if (result.ok) {
-    process.stdout.write(`✅ audit_log intact — ${result.checked} row(s) verified (${dbPath})\n`);
+    const counts = new Map<string, number>();
+    for (const row of getAuditLog(db)) {
+      const type = row.eventType ?? 'tx_signed';
+      counts.set(type, (counts.get(type) ?? 0) + 1);
+    }
+    const breakdown = [...counts].map(([type, n]) => `${type}: ${n}`).join(', ');
+    process.stdout.write(
+      `✅ audit_log intact — ${result.checked} row(s) verified` +
+        `${breakdown ? ` (${breakdown})` : ''} (${dbPath})\n`
+    );
   } else {
     process.stderr.write(
       `❌ audit_log chain broken at row id ${result.brokenAt}: ${result.reason} (${dbPath})\n`

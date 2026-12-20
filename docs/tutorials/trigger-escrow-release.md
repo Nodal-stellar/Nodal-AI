@@ -1,3 +1,7 @@
+---
+description: "Tutorial: release an escrow when a payment arrives."
+---
+
 # Release an Escrow When a Payment Arrives
 
 This walkthrough runs `scripts/examples/trigger_escrow_release.ts` on testnet. A

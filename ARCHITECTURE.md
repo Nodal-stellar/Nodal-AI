@@ -4,6 +4,24 @@ This document provides a deep dive into the architecture of Nodal AI, explaining
 
 ---
 
+## Interactive Architecture Diagram
+
+The diagram below shows how a request flows from an LLM tool call through the policy
+and spending-limit layer, the PayFiAgent orchestrator, individual tools, the signer,
+and finally on to Stellar / Soroban / x402.  Click any box to open the relevant source
+file or guide.
+
+<div align="center">
+
+![Nodal AI request-flow architecture diagram](./docs/public/architecture.svg)
+
+</div>
+
+> **Source file:** [`docs/public/architecture.svg`](./docs/public/architecture.svg)
+> — edit it directly to adjust colours, add nodes, or export for talks and social posts.
+
+---
+
 ## Directory Structure Rationale
 
 Nodal AI is structured into three clean pillars to isolate concerns, simplify development, and optimize security:

@@ -1,4 +1,10 @@
 [package]
+repository = "https://github.com/Nodal-stellar/Nodal-AI"
+homepage = "https://github.com/Nodal-stellar/Nodal-AI"
+bugs = { url = "https://github.com/Nodal-stellar/Nodal-AI/issues" }
+keywords = ["nodal-ai", "sdk", "npm"]
+author = "Your Name <your.email@example.com>"
+bin = { nodal-ai = "path/to/your/executable" }
 name = "stellar-payfi-escrow"
 version = "0.1.0"
 edition = "2021"
@@ -23,7 +29,7 @@ crate-type = ["cdylib"]
 doctest = false
 
 [dependencies]
-soroban-sdk = { version = "20.0.0", features = ["alloc"] }
+soroban-sdk = { version = "20.5.0", features = ["alloc"] }
 
 [dev-dependencies]
 soroban-sdk = { version = "20.0.0", features = ["testutils"] }

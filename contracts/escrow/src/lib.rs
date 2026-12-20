@@ -107,6 +107,10 @@ pub enum DataKey {
     /// Cumulative platform fee charged so far, used alongside
     /// `TotalReleased` to compute only the incremental fee owed on each call.
     FeePaid,
+    /// Optional allowlist of token contract addresses accepted by this escrow
+    /// (#989), configured once by `set_allowed_tokens` before `initialize`.
+    /// Appended last so the existing variants keep their storage keys.
+    AllowedTokens,
 }
 
 // ─── Escrow State ─────────────────────────────────────────────────────────────

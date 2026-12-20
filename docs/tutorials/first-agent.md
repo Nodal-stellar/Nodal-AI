@@ -1,3 +1,7 @@
+---
+description: "Tutorial: build your first Nodal AI agent."
+---
+
 # Your First Nodal AI Agent
 
 This tutorial will guide you through setting up and running your first Nodal AI agent on Stellar testnet. By the end, you'll have:

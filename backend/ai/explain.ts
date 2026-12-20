@@ -15,6 +15,8 @@
  *  2. explainResultCodes(resultCodes) – Maps an array of result-code strings
  *     (from a Horizon SubmitTransactionResponse) into a structured summary.
  *
+ * Codes covered by the FAQ (docs/guide/faq.md) also carry a `faqUrl`.
+ *
  * The mapping table covers:
  *   - Transaction-level codes (tx_*)
  *   - Operation-level codes (op_*)
@@ -30,7 +32,31 @@ export interface ResultCodeEntry {
   description: string;
   /** Actionable suggestion for the user or automated planner. */
   suggestedFix: string;
+  /** Link to the FAQ entry for this code, when there is one (docs/guide/faq.md). */
+  faqUrl?: string;
 }
+
+// ─── FAQ links ────────────────────────────────────────────────────────────────
+
+const FAQ_URL = 'https://nodal-stellar.github.io/Nodal-AI/guide/faq';
+
+/** Result codes with an entry in docs/guide/faq.md, mapped to that entry's anchor. */
+const FAQ_ANCHORS: Record<string, string> = {
+  tx_bad_seq: 'tx-bad-seq',
+  tx_bad_auth: 'tx-bad-auth',
+  tx_insufficient_balance: 'tx-insufficient-balance',
+  tx_no_source_account: 'tx-no-source-account',
+  tx_insufficient_fee: 'tx-insufficient-fee',
+  op_underfunded: 'op-underfunded',
+  op_src_no_trust: 'op-src-no-trust',
+  op_no_trust: 'op-no-trust',
+  op_not_authorized: 'op-not-authorized',
+  op_no_destination: 'op-no-destination',
+  op_line_full: 'op-line-full',
+  op_too_many_subentries: 'op-too-many-subentries',
+  op_low_reserve: 'op-low-reserve',
+  Error_Contract: 'error-contract',
+};
 
 // ─── Mapping table (top 25 codes) ─────────────────────────────────────────────
 
@@ -214,7 +240,8 @@ const RESULT_CODE_TABLE: Record<string, Omit<ResultCodeEntry, 'code'>> = {
 export function explainError(code: string): ResultCodeEntry {
   const entry = RESULT_CODE_TABLE[code];
   if (entry) {
-    return { code, ...entry };
+    const anchor = FAQ_ANCHORS[code];
+    return { code, ...entry, ...(anchor ? { faqUrl: `${FAQ_URL}#${anchor}` } : {}) };
   }
 
   return {

@@ -35,6 +35,9 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Validate package-lock.json
+        run: node -e "JSON.parse(require('fs').readFileSync('package-lock.json', 'utf8'))"
+
       - name: Install dependencies
         run: npm ci
 
@@ -46,6 +49,55 @@ jobs:
 
       - name: Type-check test files
         run: npx tsc --project tsconfig.test.json --noEmit
+
+  # Catches the damage a merge can land without any test touching it:
+  # conflict markers, invalid JSON or TOML, and TypeScript that no longer
+  # parses. `build` would also fail on the last of those, but this job names
+  # the actual problem instead of leaving it inside a compile log (#1085,
+  # #1087, #1088).
+  merge-sanity:
+    name: merge-sanity
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Reject conflict markers
+        run: |
+          if git grep -nE '^(<<<<<<< |>>>>>>> )' -- .; then
+            echo '::error::Merge conflict markers found in the tree'
+            exit 1
+          fi
+
+      - name: Validate package.json and package-lock.json
+        run: |
+          node -e "for (const f of ['package.json', 'package-lock.json']) JSON.parse(require('fs').readFileSync(f, 'utf8')); console.log('JSON OK')"
+
+      - name: Validate tracked TOML files
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          import tomllib
+
+          files = subprocess.check_output(["git", "ls-files", "*.toml"], text=True).split()
+          for path in files:
+              with open(path, "rb") as fh:
+                  tomllib.load(fh)
+          print(f"TOML OK ({len(files)} files)")
+          PY
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript parses (tsc --noEmit)
+        run: npx tsc --noEmit
 
   lint:
     runs-on: ubuntu-latest
@@ -455,3 +507,4 @@ jobs:
       - run: npm run eval:offline
       - run: npm run test:ai-safety
       - run: npm run tools:schema:check
+      - run: npm run tools:docs:check

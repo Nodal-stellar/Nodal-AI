@@ -1,3 +1,7 @@
+---
+description: "Install Nodal AI and its prerequisites."
+---
+
 # Installation
 
 ## Prerequisites

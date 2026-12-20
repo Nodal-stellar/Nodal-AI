@@ -6,6 +6,12 @@ To view all active milestones and track issue progress directly on GitHub, visit
 
 ---
 
+## Milestones and board
+
+Issues are triaged into [milestones](https://github.com/Nodal-stellar/Nodal-AI/milestones): **v1.1** (current sprint work), **v1.2** (Next Up) and **v2.0** (Future). Maintainers: the setup steps are in [`.github/PROJECT_SETUP.md`](./.github/PROJECT_SETUP.md).
+
+---
+
 ## Current Sprint
 
 *Milestone:* [Sprint 1: Core Primitives, DX & Test Reliability](https://github.com/Nodal-stellar/Nodal-AI/milestones)  

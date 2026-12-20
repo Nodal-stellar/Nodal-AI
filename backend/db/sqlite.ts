@@ -14,6 +14,7 @@ import { config } from '../config';
 import type {
   ApprovalAuditRow,
   AuditEntry,
+  AuditEventType,
   AuditRow,
   PendingApproval,
   PersistedResult,
@@ -124,18 +125,23 @@ export function appendAuditEntry(entry: AuditEntry): AuditRow {
     const info = db
       .prepare(
         `INSERT INTO audit_log
-           (ts, correlationId, taskType, txHash, envelopeHash, destination, asset, amount, prevHash, hash)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           (ts, correlationId, taskType, txHash, envelopeHash, destination, asset, amount,
+            eventType, actor, detail, prevHash, hash)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         entry.ts,
         entry.correlationId ?? null,
         entry.taskType,
-        entry.txHash ?? null,
+        // Decision entries (#1022) have no transaction; the column is NOT NULL.
+        entry.txHash ?? '',
         entry.envelopeHash ?? null,
         entry.destination ?? null,
         entry.asset ?? null,
         entry.amount ?? null,
+        entry.eventType ?? 'tx_signed',
+        entry.actor ?? null,
+        entry.detail ?? null,
         prevHash,
         hash
       );
@@ -151,10 +157,11 @@ export function appendAuditEntry(entry: AuditEntry): AuditRow {
   return append.immediate();
 }
 
-export function getAuditLog(): AuditRow[] {
-  const rows = getDb()
+export function getAuditLog(db: Database.Database = getDb()): AuditRow[] {
+  const rows = db
     .prepare(
-      `SELECT id, ts, correlationId, taskType, txHash, envelopeHash, destination, asset, amount, prevHash, hash
+      `SELECT id, ts, correlationId, taskType, txHash, envelopeHash, destination, asset, amount,
+              eventType, actor, detail, prevHash, hash
        FROM audit_log ORDER BY id ASC`
     )
     .all() as Array<{
@@ -167,6 +174,9 @@ export function getAuditLog(): AuditRow[] {
     destination: string | null;
     asset: string | null;
     amount: string | null;
+    eventType: AuditEventType;
+    actor: string | null;
+    detail: string | null;
     prevHash: string;
     hash: string;
   }>;
@@ -176,11 +186,14 @@ export function getAuditLog(): AuditRow[] {
     ts: r.ts,
     correlationId: r.correlationId ?? undefined,
     taskType: r.taskType,
-    txHash: r.txHash ?? undefined,
+    txHash: r.txHash || undefined,
     envelopeHash: r.envelopeHash ?? undefined,
     destination: r.destination ?? undefined,
     asset: r.asset ?? undefined,
     amount: r.amount ?? undefined,
+    eventType: r.eventType,
+    actor: r.actor ?? undefined,
+    detail: r.detail ?? undefined,
     prevHash: r.prevHash,
     hash: r.hash,
   }));

@@ -1,0 +1,109 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.nodal-stellar/nodal-ai",
+  "title": "Nodal AI",
+  "description": "Agentic Stellar payment server with x402/PayFi support. Gives AI agents the ability to send XLM/USDC, invoke Soroban smart contracts, manage escrow, and pay x402-gated APIs — all with configurable spending limits and human-approval guardrails.",
+  "websiteUrl": "https://nodal-stellar.github.io/Nodal-AI/",
+  "repository": {
+    "url": "https://github.com/Nodal-stellar/Nodal-AI",
+    "source": "github"
+  },
+  "version": "1.0.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "nodal-ai",
+      "version": "1.0.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "nodal-mcp"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "AGENT_SECRET_KEY",
+          "description": "Stellar secret key (S…, 56 chars) used to sign transactions. Generate one at https://laboratory.stellar.org/#account-creator",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "STELLAR_NETWORK",
+          "description": "Stellar network to target. Valid values: testnet | mainnet | futurenet",
+          "default": "testnet",
+          "choices": ["testnet", "mainnet", "futurenet"]
+        },
+        {
+          "name": "HORIZON_URL",
+          "description": "Horizon REST API URL for the selected network. Testnet: https://horizon-testnet.stellar.org  Mainnet: https://horizon.stellar.org",
+          "default": "https://horizon-testnet.stellar.org"
+        },
+        {
+          "name": "SOROBAN_RPC_URL",
+          "description": "Soroban RPC URL for the selected network. Testnet: https://soroban-testnet.stellar.org",
+          "default": "https://soroban-testnet.stellar.org"
+        },
+        {
+          "name": "LLM_PROVIDER",
+          "description": "LLM provider for the natural-language planner layer. Valid values: openai | anthropic | mock. Omit to run in deterministic JSON-task mode only.",
+          "choices": ["openai", "anthropic", "mock"]
+        },
+        {
+          "name": "LLM_API_KEY",
+          "description": "API key for the configured LLM_PROVIDER (OpenAI or Anthropic). Required when LLM_PROVIDER is openai or anthropic.",
+          "isSecret": true
+        },
+        {
+          "name": "MCP_API_TOKEN",
+          "description": "Bearer token required on every MCP HTTP route. Mandatory when MCP_TRANSPORT=http and MCP_ALLOW_PAYMENTS=true.",
+          "isSecret": true
+        },
+        {
+          "name": "MCP_ALLOW_PAYMENTS",
+          "description": "Allow value-moving tools (payments, swaps, contract invocations) to be called via MCP. Set to true only when MCP_API_TOKEN is configured and the MCP port is not publicly exposed.",
+          "default": "false",
+          "choices": ["true", "false"]
+        },
+        {
+          "name": "AGENT_SPENDING_LIMIT",
+          "description": "Global maximum amount (in X402_ASSET_CODE units) the agent may spend within the rolling spending window.",
+          "default": "100"
+        },
+        {
+          "name": "X402_ASSET_CODE",
+          "description": "Asset code for the x402 payment standard. Use XLM for native lumens or a custom code (e.g. USDC).",
+          "default": "USDC"
+        },
+        {
+          "name": "X402_ASSET_ISSUER",
+          "description": "Issuer account for the x402 asset (56-character G-address). Required for non-native assets.",
+          "default": "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
+        },
+        {
+          "name": "DB_PATH",
+          "description": "Path to the SQLite database file holding nonces and spending history.",
+          "default": "./agent.db"
+        },
+        {
+          "name": "LOG_LEVEL",
+          "description": "Log verbosity level.",
+          "default": "info",
+          "choices": ["debug", "info", "warn", "error"]
+        }
+      ]
+    }
+  ],
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "tool": "mcp-publisher",
+      "build_info": {
+        "repository": "https://github.com/Nodal-stellar/Nodal-AI"
+      }
+    }
+  }
+}

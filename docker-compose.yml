@@ -299,6 +299,24 @@ services:
     networks:
       - nodal-net
 
+  # ── Jaeger trace viewer (optional, not started by default) ───────────────────
+  # docker compose --profile tracing up, run the agent with
+  # OTLP_ENDPOINT=http://jaeger:4318 and open http://localhost:16686. Task, tool
+  # and outbound HTTP spans (webhooks, x402, anchors) appear under one trace.
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    container_name: nodal-jaeger
+    profiles:
+      - tracing                 # only starts with: docker compose --profile tracing up
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "127.0.0.1:16686:16686" # UI, loopback only
+      - "127.0.0.1:4318:4318"   # OTLP over HTTP
+    restart: unless-stopped
+    networks:
+      - nodal-net
+
 networks:
   nodal-net:
     driver: bridge

@@ -1,6 +1,16 @@
+---
+description: "On-chain spending policy design for Nodal AI."
+---
+
 # Design Documentation
 
 This section contains in-depth design documents for Nodal AI's architecture and security features.
+
+## Nodal Brand & Logo Assets
+
+- **Logo**: SVG format featuring Nodal AI branding.
+- **Color Palette**: Primary `#4A90E2`, Secondary `#D0021B`, Accent `#F5A623`.
+- **Usage**: Use the brand assets for repository headers, documentation, and official sharing previews.
 
 ## On-Chain Agent Spending Policy
 

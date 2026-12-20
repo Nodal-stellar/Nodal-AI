@@ -43,6 +43,7 @@ import { toStroops } from '../utils/amount';
 import { caip2Network } from '../x402/middleware';
 import { emitAlert } from '../alerts';
 import { dispatchWebhook } from '../webhook';
+import { recordMppChannelTransition } from '../metrics';
 
 const log = createLogger('mpp-session');
 
@@ -296,9 +297,11 @@ async function updateChannelStatus(
   if (!state) {
     throw new ValidationError(`Channel ${channelId} not found`);
   }
+  const previous = state.status;
   state.status = status;
   if (closedAt) state.closedAt = closedAt;
   await saveChannelState(state);
+  recordMppChannelTransition(previous, status);
 }
 
 // ─── Client ─────────────────────────────────────────────────────────────────
@@ -311,7 +314,7 @@ export class MppSessionClient {
 
   constructor(signer: Signer = createAgentSigner()) {
     this.signer = signer;
-    this.network = caip2Network(config.STELLAR_NETWORK);
+    this.network = toCaip2(config.STELLAR_NETWORK);
     this.networkPassphrase = resolveNetworkPassphrase(config.STELLAR_NETWORK);
   }
 
@@ -376,6 +379,7 @@ export class MppSessionClient {
     state.latestCommitment = commitment;
 
     await saveChannelState(state);
+    recordMppChannelTransition(null, state.status);
 
     log.info(
       { channelId, participant, asset, totalAmount: totalDecimal, timeoutSeconds },
@@ -632,9 +636,11 @@ export async function sweepExpiredChannels(now: Date = new Date()): Promise<Chan
     if (!EXPIRABLE_STATUSES.has(state.status)) continue;
     if (new Date(state.timeoutAt).getTime() > now.getTime()) continue;
 
+    const previous = state.status;
     state.status = 'Expired';
     state.closedAt = now.toISOString();
     await saveChannelState(state);
+    recordMppChannelTransition(previous, 'Expired');
     expired.push(state);
 
     releaseChannelReservation(state);

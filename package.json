@@ -2,6 +2,30 @@
   "name": "nodal-ai",
   "version": "1.0.0",
   "description": "Modular, secure Stellar Agent Kit with PayFi / x402 support",
+  "bin": {
+    "nodal": "./dist/cjs/mcp/index.js",
+    "nodal-mcp": "./dist/cjs/mcp/index.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Nodal-stellar/Nodal-AI.git"
+  },
+  "homepage": "https://nodal-stellar.github.io/Nodal-AI/",
+  "bugs": {
+    "url": "https://github.com/Nodal-stellar/Nodal-AI/issues"
+  },
+  "keywords": [
+    "stellar",
+    "soroban",
+    "x402",
+    "ai-agent",
+    "mcp",
+    "payfi",
+    "payments",
+    "agentic-payments",
+    "llm",
+    "usdc"
+  ],
   "engines": {
     "node": ">=22.0.0"
   },
@@ -58,14 +82,20 @@
     "format:check": "prettier --check \"backend/**/*.ts\" \"tests/**/*.ts\" \"scripts/**/*.ts\"",
     "audit": "npm audit --audit-level=high",
     "prepare": "husky install",
+    "docs:dev": "vitepress dev docs",
+    "docs:build": "vitepress build docs",
+    "docs:preview": "vitepress preview docs"
     "changelog:update": "conventional-changelog -p angular -i CHANGELOG.md -s",
     "docs:generate": "typedoc",
-    "docs:build": "npm run docs:generate && npx vitepress build docs",
+    "docs:llms": "node scripts/generate_llms_txt.mjs",
+    "docs:build": "npm run docs:generate && npm run docs:llms && npx vitepress build docs",
     "docs:dev": "npx vitepress dev docs",
     "docs:preview": "npx vitepress preview docs",
     "eval:offline": "npx tsx tests/evals/runner.ts",
     "tools:schema": "npx ts-node backend/ai/toolSchemas.ts",
-    "tools:schema:check": "npx ts-node backend/ai/toolSchemas.ts --check"
+    "tools:schema:check": "npx ts-node backend/ai/toolSchemas.ts --check",
+    "tools:docs": "npx ts-node backend/ai/toolDocs.ts",
+    "tools:docs:check": "npx ts-node backend/ai/toolDocs.ts --check"
   },
   "lint-staged": {
     "backend/**/*.ts": [
@@ -118,6 +148,8 @@
     "prettier": "3.9.6",
     "typedoc": "0.28.20",
     "typescript": "5.9.3",
+    "vitepress": "^1.6.0",
+    "vitest": "3.2.7"
     "vitepress": "1.6.4",
     "vitest": "4.1.12"
   },

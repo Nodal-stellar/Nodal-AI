@@ -428,7 +428,6 @@ describe.each(backends)('Storage ($name)', (backend) => {
       expect(afterDelete.some((t) => t.id === 'trig-1')).toBe(false);
     });
   });
-  });
 
   describe('nonce store', () => {
     it('remembers used nonces and treats repeat adds as no-ops', async () => {

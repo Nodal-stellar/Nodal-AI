@@ -1,3 +1,7 @@
+---
+description: "Tutorial: connect an MCP client to Nodal AI."
+---
+
 # Connect an MCP Client to Nodal AI
 
 This tutorial connects Claude Desktop or Cursor to Nodal AI over the Model Context

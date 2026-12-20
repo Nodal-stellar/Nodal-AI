@@ -1,3 +1,7 @@
+---
+description: "Why use Nodal AI for agent payments on Stellar."
+---
+
 # Why Nodal AI?
 
 In the era of PayFi, payments are no longer just passive transfers — they are programmable, autonomous, and integrated into the global financial fabric. Nodal AI bridges the gap between AI reasoning and Stellar's high-speed, low-cost network.

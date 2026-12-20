@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Interactive SVG architecture diagram (`docs/public/architecture.svg`) with dark/light
+  mode support and clickable boxes linking to source files. Embedded in `ARCHITECTURE.md`
+  and the new docs home page (`docs/index.md`). (#1114)
+- Three-part tutorial: build and monetise a paid AI API on Stellar with Nodal x402
+  (`docs/tutorials/paid-ai-api-with-x402.md`). Covers paywalling an Express endpoint,
+  OpenAPI discoverability with `x-payment` extension, and earnings monitoring. (#1112)
+- Tutorial: give an AI agent a Stellar wallet with spending limits in 10 minutes
+  (`docs/tutorials/ai-wallet-with-spending-limits.md`). Full walkthrough with Claude
+  Desktop MCP configuration, approval gate demo, and audit log inspection. (#1113)
+- VitePress documentation site (`docs/.vitepress/config.ts`) with version selector,
+  full-text search, edit-on-GitHub links, and Mermaid diagram support. (#1116)
+- `What's New` pages under `docs/releases/` — one per release, generated automatically
+  by the new `.github/workflows/docs.yml` CI job. (#1116)
+- GitHub Actions docs workflow (`.github/workflows/docs.yml`): builds VitePress on every
+  push to `main` and on release tags, auto-generates `What's New in vX.Y.Z` pages from
+  CHANGELOG entries, deploys to GitHub Pages. (#1116)
+- `docs:dev`, `docs:build`, and `docs:preview` npm scripts for local documentation
+  development. (#1116)
+- Enhanced documentation for vitest configuration, including detailed explanation of `isolate: true` behavior and coverage thresholds
+- Inline comments in `tests/soroban_invoke.test.ts` explaining mock architecture and test isolation patterns
+- CHANGELOG.md following Keep a Changelog format for tracking releases and changes
+
+### Fixed
+
+- Quick Start code blocks in README.md — commands are now properly enclosed in fenced code blocks
 ## [1.0.0] - 2026-11-22
 
 ### Breaking Changes

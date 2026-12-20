@@ -11,6 +11,9 @@ import { createHash } from 'crypto';
 import type Database from 'better-sqlite3';
 import type { AgentResult } from './agent';
 import * as sqlite from './db/sqlite';
+import { createLogger } from './utils/logger';
+
+const auditLog = createLogger('audit');
 
 // ─── Agent results ────────────────────────────────────────────────────────────
 
@@ -45,6 +48,18 @@ export function getResults(limit = 100, offset = 0): PersistedResult[] {
 
 export const AUDIT_GENESIS_HASH = '0'.repeat(64);
 
+/**
+ * What an audit entry records (#1022): a signed transaction, or one of the
+ * decisions that lead to transactions being signed or halted.
+ */
+export type AuditEventType =
+  | 'tx_signed'
+  | 'approval_decided'
+  | 'agent_paused'
+  | 'agent_resumed'
+  | 'trigger_fired'
+  | 'plan_confirmed';
+
 export interface AuditEntry {
   ts: string;
   correlationId?: string;
@@ -54,6 +69,12 @@ export interface AuditEntry {
   destination?: string;
   asset?: string;
   amount?: string;
+  /** Defaults to `tx_signed`, the only kind of entry written before #1022. */
+  eventType?: AuditEventType;
+  /** Who made the decision: an approver name, `admin`, `trigger:<id>`, `plan:<id>`. */
+  actor?: string;
+  /** Decision details as JSON, e.g. `{"approvalId":"…","decision":"approved"}`. */
+  detail?: string;
 }
 
 export interface AuditRow extends AuditEntry {
@@ -63,14 +84,16 @@ export interface AuditRow extends AuditEntry {
 }
 
 export interface AuditVerification {
-  valid: boolean;
-  tamperedAtId?: number;
+  ok: boolean;
+  /** Rows verified before the first broken one (all rows when `ok`). */
+  checked: number;
+  /** Id of the first row that does not verify. */
+  brokenAt?: number;
   reason?: string;
-  rowsChecked: number;
 }
 
 export function computeAuditHash(prevHash: string, entry: AuditEntry): string {
-  const canonical = [
+  const fields = [
     prevHash,
     entry.ts,
     entry.correlationId ?? '',
@@ -80,51 +103,81 @@ export function computeAuditHash(prevHash: string, entry: AuditEntry): string {
     entry.destination ?? '',
     entry.asset ?? '',
     entry.amount ?? '',
-  ].join('|');
+  ];
 
-  return createHash('sha256').update(canonical).digest('hex');
+  // Rows written before #1022 are `tx_signed` with no actor or detail. Leaving
+  // those fields out of their canonical form keeps their stored hashes valid;
+  // every other row includes them, so changing any of them breaks the chain.
+  const eventType = entry.eventType ?? 'tx_signed';
+  if (eventType !== 'tx_signed' || entry.actor || entry.detail) {
+    fields.push(eventType, entry.actor ?? '', entry.detail ?? '');
+  }
+
+  return createHash('sha256').update(fields.join('|')).digest('hex');
 }
 
 export function appendAuditEntry(entry: AuditEntry): AuditRow {
   return sqlite.appendAuditEntry(entry);
 }
 
-export function getAuditLog(): AuditRow[] {
-  return sqlite.getAuditLog();
+/**
+ * Append a decision entry (#1022) to the same hash chain as signed
+ * transactions. A failure is logged rather than thrown: the decision itself
+ * (a pause, an approval) must still take effect.
+ */
+export function recordAuditDecision(
+  eventType: Exclude<AuditEventType, 'tx_signed'>,
+  actor: string,
+  entry: Omit<AuditEntry, 'ts' | 'eventType' | 'actor'>
+): void {
+  try {
+    appendAuditEntry({ ...entry, ts: new Date().toISOString(), eventType, actor });
+  } catch (err) {
+    auditLog.error(
+      { eventType, actor, error: err instanceof Error ? err.message : String(err) },
+      'Failed to append audit decision entry'
+    );
+  }
 }
 
-export function verifyAuditChain(): AuditVerification {
-  const rows = getAuditLog();
-  if (rows.length === 0) {
-    return { valid: true, rowsChecked: 0 };
-  }
+export function getAuditLog(db?: Database.Database): AuditRow[] {
+  return sqlite.getAuditLog(db);
+}
 
+/**
+ * Recompute the hash chain from the genesis hash forward (`npm run
+ * audit:verify`). Covers every entry type. Stops at the first row that was
+ * modified, removed or reordered.
+ *
+ * @param db - Database to verify; the agent's own database when omitted.
+ */
+export function verifyAuditChain(db?: Database.Database): AuditVerification {
+  const rows = getAuditLog(db);
   let expectedPrevHash = AUDIT_GENESIS_HASH;
 
-  for (const row of rows) {
+  for (const [index, row] of rows.entries()) {
     if (row.prevHash !== expectedPrevHash) {
       return {
-        valid: false,
-        tamperedAtId: row.id,
-        reason: `Broken chain: expected prevHash ${expectedPrevHash}, found ${row.prevHash}`,
-        rowsChecked: rows.indexOf(row),
+        ok: false,
+        checked: index,
+        brokenAt: row.id,
+        reason: `prevHash does not match the previous row: a row was removed or reordered`,
       };
     }
 
-    const recomputedHash = computeAuditHash(row.prevHash, row);
-    if (row.hash !== recomputedHash) {
+    if (row.hash !== computeAuditHash(row.prevHash, row)) {
       return {
-        valid: false,
-        tamperedAtId: row.id,
-        reason: `Hash mismatch at id ${row.id}: stored ${row.hash}, computed ${recomputedHash}`,
-        rowsChecked: rows.indexOf(row),
+        ok: false,
+        checked: index,
+        brokenAt: row.id,
+        reason: `hash does not match the row contents: the row was modified`,
       };
     }
 
     expectedPrevHash = row.hash;
   }
 
-  return { valid: true, rowsChecked: rows.length };
+  return { ok: true, checked: rows.length };
 }
 
 // ─── Cumulative spending window (#244) ────────────────────────────────────────
@@ -308,4 +361,172 @@ export function clearX402RateRecords(): void {
 
 export function _setDb(db: Database.Database | null): void {
   sqlite._setDb(db);
+}
+
+// ─── Plan persistence (issue #908) ───────────────────────────────────────────
+
+export type PlanStatus = 'pending' | 'confirmed' | 'cancelled' | 'expired' | 'executed';
+
+export type PlanAuditEvent =
+  | 'created'
+  | 'confirmed'
+  | 'cancelled'
+  | 'expired'
+  | 'executed'
+  | 'execute_failed';
+
+export interface PersistedPlan {
+  id: string;
+  /** SHA-256 hex of JSON.stringify(tasks). */
+  hash: string;
+  /** Raw JSON string of the tasks array. */
+  tasks: string;
+  /** Human-readable summary. */
+  preview: string;
+  status: PlanStatus;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface PlanAuditRow {
+  id: number;
+  planId: string;
+  event: PlanAuditEvent;
+  ts: string;
+  detail: string | null;
+}
+
+/** Compute the canonical hash for a tasks array. */
+export function computePlanHash(tasks: unknown): string {
+  return createHash('sha256').update(JSON.stringify(tasks)).digest('hex');
+}
+
+/** Persist a newly created plan in `pending` status and write a `created` audit row. */
+export function savePlan(plan: Omit<PersistedPlan, 'status'>): PersistedPlan {
+  const db = getDb();
+  const persist = db.transaction((): PersistedPlan => {
+    db.prepare(
+      `INSERT INTO plans (id, hash, tasks, preview, status, createdAt, expiresAt)
+       VALUES (@id, @hash, @tasks, @preview, 'pending', @createdAt, @expiresAt)`
+    ).run(plan);
+    db.prepare(
+      `INSERT INTO plan_audit_log (planId, event, ts, detail) VALUES (?, 'created', ?, NULL)`
+    ).run(plan.id, new Date().toISOString());
+    return { ...plan, status: 'pending' };
+  });
+  return persist();
+}
+
+/** Load a single plan by id. Returns undefined when not found. */
+export function getPlan(id: string): PersistedPlan | undefined {
+  return getDb()
+    .prepare(`SELECT id, hash, tasks, preview, status, createdAt, expiresAt FROM plans WHERE id = ?`)
+    .get(id) as PersistedPlan | undefined;
+}
+
+/**
+ * Atomically confirm a pending, unexpired plan.
+ *
+ * Uses a conditional UPDATE so two concurrent confirm calls can never both
+ * succeed.  The plan moves to `confirmed`; callers should then immediately
+ * execute it and call `markPlanExecuted` or `markPlanExecuteFailed`.
+ *
+ * @returns true when this call made the transition, false otherwise.
+ */
+export function confirmPlan(id: string, now: string = new Date().toISOString()): boolean {
+  const db = getDb();
+  const confirm = db.transaction((): boolean => {
+    const info = db
+      .prepare(
+        `UPDATE plans SET status = 'confirmed'
+         WHERE id = ? AND status = 'pending' AND expiresAt > ?`
+      )
+      .run(id, now);
+    if (info.changes !== 1) return false;
+    db.prepare(
+      `INSERT INTO plan_audit_log (planId, event, ts, detail) VALUES (?, 'confirmed', ?, NULL)`
+    ).run(id, now);
+    return true;
+  });
+  return confirm();
+}
+
+/**
+ * Atomically cancel a pending plan.
+ *
+ * @returns true when this call made the transition, false otherwise.
+ */
+export function cancelPlan(id: string, now: string = new Date().toISOString()): boolean {
+  const db = getDb();
+  const cancel = db.transaction((): boolean => {
+    const info = db
+      .prepare(`UPDATE plans SET status = 'cancelled' WHERE id = ? AND status = 'pending'`)
+      .run(id);
+    if (info.changes !== 1) return false;
+    db.prepare(
+      `INSERT INTO plan_audit_log (planId, event, ts, detail) VALUES (?, 'cancelled', ?, NULL)`
+    ).run(id, now);
+    return true;
+  });
+  return cancel();
+}
+
+/**
+ * Mark a confirmed plan as executed.
+ * @param detail - Optional JSON-serialisable detail (e.g. tx hashes).
+ */
+export function markPlanExecuted(id: string, detail?: unknown): void {
+  const db = getDb();
+  const ts = new Date().toISOString();
+  db.transaction(() => {
+    db.prepare(`UPDATE plans SET status = 'executed' WHERE id = ? AND status = 'confirmed'`).run(id);
+    db.prepare(
+      `INSERT INTO plan_audit_log (planId, event, ts, detail) VALUES (?, 'executed', ?, ?)`
+    ).run(id, ts, detail !== undefined ? JSON.stringify(detail) : null);
+  })();
+}
+
+/** Mark a confirmed plan as failed to execute. */
+export function markPlanExecuteFailed(id: string, error: string): void {
+  const db = getDb();
+  const ts = new Date().toISOString();
+  db.transaction(() => {
+    // Revert to pending so the operator can retry.
+    db.prepare(`UPDATE plans SET status = 'pending' WHERE id = ? AND status = 'confirmed'`).run(id);
+    db.prepare(
+      `INSERT INTO plan_audit_log (planId, event, ts, detail) VALUES (?, 'execute_failed', ?, ?)`
+    ).run(id, ts, JSON.stringify({ error }));
+  })();
+}
+
+/**
+ * Mark every pending plan past its deadline as `expired`.
+ * @returns ids that were expired in this call.
+ */
+export function expireOldPlans(now: string = new Date().toISOString()): string[] {
+  const db = getDb();
+  const expire = db.transaction((): string[] => {
+    const rows = db
+      .prepare(`SELECT id FROM plans WHERE status = 'pending' AND expiresAt <= ?`)
+      .all(now) as Array<{ id: string }>;
+    const update = db.prepare(`UPDATE plans SET status = 'expired' WHERE id = ?`);
+    const audit = db.prepare(
+      `INSERT INTO plan_audit_log (planId, event, ts, detail) VALUES (?, 'expired', ?, NULL)`
+    );
+    for (const { id } of rows) {
+      update.run(id);
+      audit.run(id, now);
+    }
+    return rows.map((r) => r.id);
+  });
+  return expire();
+}
+
+/** Full audit trail for a plan, oldest first. */
+export function getPlanAuditLog(planId: string): PlanAuditRow[] {
+  return getDb()
+    .prepare(
+      `SELECT id, planId, event, ts, detail FROM plan_audit_log WHERE planId = ? ORDER BY id ASC`
+    )
+    .all(planId) as PlanAuditRow[];
 }

@@ -1,3 +1,7 @@
+---
+description: "The Nodal AI security model."
+---
+
 # Security Model
 
 Nodal AI is designed with security as a primary concern.
@@ -18,12 +22,10 @@ Secrets are never stored in the codebase. Use one of the following:
 
 Configure spending limits to prevent unauthorized transactions:
 
-```typescript
-const agent = new Agent({
-  security: {
-    spendingLimit: 1000 // in XLM
-  }
-});
+```bash
+AGENT_SPENDING_LIMIT=1000
+# or per asset
+SPENDING_LIMITS=XLM:1000
 ```
 
 ## Best Practices

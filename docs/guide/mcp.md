@@ -1,3 +1,7 @@
+---
+description: "Expose Nodal AI tools to Claude Desktop, Cursor and other MCP clients."
+---
+
 # MCP Server
 
 Nodal AI exposes its agent tools to Model Context Protocol (MCP) clients such

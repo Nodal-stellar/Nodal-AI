@@ -9,6 +9,9 @@ import { TriggerManager } from '../backend/triggers';
 import { PayFiAgent, AgentTask } from '../backend/agent';
 import { config } from '../backend/config';
 import { _setDb, getDb, dbCleanup } from '../backend/persistence';
+import { alertTriggerFailed } from '../backend/alerts';
+import { ErrorType } from '../backend/errors';
+import { metricsRegistry, renderMetrics } from '../backend/metrics';
 
 // Mock config for tests
 vi.mock('../backend/config', () => ({
@@ -33,6 +36,11 @@ vi.mock('../backend/rpc_client', () => ({
     getLatestLedger: vi.fn().mockResolvedValue({ sequence: 1 }),
     getEvents: vi.fn().mockResolvedValue({ events: [], cursor: '' }),
   },
+}));
+
+vi.mock('../backend/alerts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../backend/alerts')>()),
+  alertTriggerFailed: vi.fn(),
 }));
 
 // Create a mock agent for testing
@@ -329,5 +337,81 @@ describe('TriggerManager', () => {
 
       agentRunSpy.mockRestore();
     });
+  });
+});
+
+describe('TriggerManager trigger failure alerts (#1019)', () => {
+  beforeEach(() => {
+    dbCleanup();
+    vi.resetAllMocks();
+    metricsRegistry.resetMetrics();
+  });
+
+  async function fire(result: unknown) {
+    const agent = createMockAgent();
+    const manager = new TriggerManager(agent);
+    const trigger = await manager.createTrigger({
+      source: 'payment',
+      filter: {},
+      task: { type: 'account_info', payload: {} },
+    });
+    const run = vi.spyOn(agent, 'run');
+    if (result instanceof Error) run.mockRejectedValue(result);
+    else run.mockResolvedValue(result as any);
+    return { trigger, done: (manager as any).runTrigger(trigger) as Promise<void> };
+  }
+
+  it('raises one trigger_failed alert when the fired task fails', async () => {
+    const { trigger, done } = await fire({
+      success: false,
+      taskType: 'account_info',
+      error: 'account not found',
+    });
+    await done;
+
+    expect(await renderMetrics()).toContain(
+      'nodal_trigger_fires_total{source="payment",result="failure"} 1'
+    );
+    expect(alertTriggerFailed).toHaveBeenCalledTimes(1);
+    expect(alertTriggerFailed).toHaveBeenCalledWith({
+      triggerId: trigger.id,
+      source: 'payment',
+      taskType: 'account_info',
+      error: 'account not found',
+    });
+  });
+
+  it('raises a trigger_failed alert and rethrows when the task throws', async () => {
+    const { done } = await fire(new Error('rpc down'));
+
+    await expect(done).rejects.toThrow('rpc down');
+    expect(alertTriggerFailed).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(alertTriggerFailed).mock.calls[0]![0]).toMatchObject({ error: 'rpc down' });
+  });
+
+  it('does not alert when the task succeeds', async () => {
+    const { done } = await fire({ success: true, taskType: 'account_info' });
+    await done;
+
+    expect(await renderMetrics()).toContain(
+      'nodal_trigger_fires_total{source="payment",result="success"} 1'
+    );
+
+    expect(alertTriggerFailed).not.toHaveBeenCalled();
+  });
+
+  it('does not alert when the task is held for approval', async () => {
+    const { done } = await fire({
+      success: false,
+      taskType: 'account_info',
+      errorType: ErrorType.PendingApproval,
+    });
+    await done;
+
+    expect(await renderMetrics()).toContain(
+      'nodal_trigger_fires_total{source="payment",result="pending_approval"} 1'
+    );
+
+    expect(alertTriggerFailed).not.toHaveBeenCalled();
   });
 });

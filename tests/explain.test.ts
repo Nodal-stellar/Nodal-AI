@@ -12,6 +12,8 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import * as fs from 'fs';
+import * as path from 'path';
 import { explainError, explainResultCodes, ResultCodeEntry } from '../backend/ai/explain';
 
 // ─── Known codes that must be in the mapping table ────────────────────────────
@@ -135,5 +137,28 @@ describe('explainResultCodes', () => {
   it('summary contains descriptions for failure codes only (not op_success)', () => {
     const result = explainResultCodes(['tx_success', 'op_success']);
     expect(result.summary).toBe('All operations succeeded.');
+  });
+});
+
+describe('FAQ links', () => {
+  const faq = fs.readFileSync(path.resolve(__dirname, '../docs/guide/faq.md'), 'utf8');
+
+  it('links every code that has a FAQ entry to an anchor that exists', () => {
+    const linked = TOP_25_CODES.filter((code) => explainError(code).faqUrl !== undefined);
+    expect(linked.length).toBeGreaterThan(10);
+    for (const code of linked) {
+      const anchor = explainError(code).faqUrl!.split('#')[1];
+      expect(faq, `${code} -> #${anchor}`).toContain(`{#${anchor}}`);
+    }
+  });
+
+  it('points op_no_trust at its FAQ entry', () => {
+    expect(explainError('op_no_trust').faqUrl).toBe(
+      'https://nodal-stellar.github.io/Nodal-AI/guide/faq#op-no-trust'
+    );
+  });
+
+  it('has no FAQ link for unknown codes', () => {
+    expect(explainError('totally_unknown_code').faqUrl).toBeUndefined();
   });
 });

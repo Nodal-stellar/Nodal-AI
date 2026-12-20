@@ -1,5 +1,13 @@
 # Stellar PayFi Escrow Contract
 
+![CI](https://img.shields.io/circleci/build/github/Nodal-stellar/Nodal-AI/main)
+![Docs](https://img.shields.io/badge/docs-deployed-brightgreen)
+![npm](https://img.shields.io/npm/v/some-package)
+![PyPI](https://img.shields.io/pypi/v/some-package)
+![License](https://img.shields.io/badge/license-MIT-blue)
+![Release](https://img.shields.io/github/v/release/Nodal-stellar/Nodal-AI)
+
+
 **Note:** This repository uses a Cargo workspace defined in `contracts/Cargo.toml` that includes both `escrow` and `agent_policy` crates. Ensure the workspace file exists for CI to build and test all contracts.
 
 A production-grade, secure, and gas-efficient Soroban (Stellar) escrow smart contract designed for PayFi operations. The contract enforces state transitions, multi-party authorization, and time-locked balances.

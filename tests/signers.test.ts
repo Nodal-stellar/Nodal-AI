@@ -6,8 +6,11 @@
  * key held inside Vault, so signatures are verified end-to-end.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import axios from 'axios';
+import { mkdtempSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import {
   Account,
   Asset,
@@ -26,6 +29,10 @@ const { mockConfig } = vi.hoisted(() => ({
     VAULT_ADDR: undefined as string | undefined,
     VAULT_TRANSIT_MOUNT: 'transit',
     VAULT_TRANSIT_KEY: undefined as string | undefined,
+    VAULT_AUTH_METHOD: 'token' as 'token' | 'approle' | 'kubernetes',
+    VAULT_ROLE_ID: undefined as string | undefined,
+    VAULT_SECRET_ID_FILE: undefined as string | undefined,
+    VAULT_K8S_ROLE: undefined as string | undefined,
     agentKeypair: (): unknown => undefined,
   },
 }));
@@ -176,6 +183,10 @@ describe('createSigner', () => {
     mockConfig.SIGNER_BACKEND = 'local';
     mockConfig.VAULT_ADDR = undefined;
     mockConfig.VAULT_TRANSIT_KEY = undefined;
+    mockConfig.VAULT_AUTH_METHOD = 'token';
+    mockConfig.VAULT_ROLE_ID = undefined;
+    mockConfig.VAULT_SECRET_ID_FILE = undefined;
+    mockConfig.VAULT_K8S_ROLE = undefined;
     delete process.env.VAULT_TOKEN;
   });
 
@@ -208,5 +219,257 @@ describe('createSigner', () => {
     mockConfig.VAULT_ADDR = VAULT_ADDR;
 
     expect(() => createSigner()).toThrow(/requires VAULT_ADDR, VAULT_TRANSIT_KEY and VAULT_TOKEN/);
+  });
+
+  it('logs in with AppRole when VAULT_AUTH_METHOD=approle, without VAULT_TOKEN', async () => {
+    const vaultKey = Keypair.random();
+    mockVaultAuth(vaultKey);
+    const secretIdFile = join(mkdtempSync(join(tmpdir(), 'nodal-vault-')), 'secret-id');
+    writeFileSync(secretIdFile, 'secret-123');
+    mockConfig.SIGNER_BACKEND = 'vault';
+    mockConfig.VAULT_ADDR = VAULT_ADDR;
+    mockConfig.VAULT_TRANSIT_KEY = KEY_NAME;
+    mockConfig.VAULT_AUTH_METHOD = 'approle';
+    mockConfig.VAULT_ROLE_ID = 'role-abc';
+    mockConfig.VAULT_SECRET_ID_FILE = secretIdFile;
+
+    const signer = createSigner();
+
+    expect(await signer.publicKey()).toBe(vaultKey.publicKey());
+    expect(axios.post).toHaveBeenCalledWith(
+      `${VAULT_ADDR}/v1/auth/approle/login`,
+      { role_id: 'role-abc', secret_id: 'secret-123' },
+      expect.anything()
+    );
+  });
+
+  it('throws when AppRole auth is missing its role ID or secret ID file', () => {
+    mockConfig.SIGNER_BACKEND = 'vault';
+    mockConfig.VAULT_ADDR = VAULT_ADDR;
+    mockConfig.VAULT_TRANSIT_KEY = KEY_NAME;
+    mockConfig.VAULT_AUTH_METHOD = 'approle';
+
+    expect(() => createSigner()).toThrow(/requires VAULT_ROLE_ID and VAULT_SECRET_ID_FILE/);
+  });
+
+  it('throws when Kubernetes auth is missing its role', () => {
+    mockConfig.SIGNER_BACKEND = 'vault';
+    mockConfig.VAULT_ADDR = VAULT_ADDR;
+    mockConfig.VAULT_TRANSIT_KEY = KEY_NAME;
+    mockConfig.VAULT_AUTH_METHOD = 'kubernetes';
+
+    expect(() => createSigner()).toThrow(/requires VAULT_K8S_ROLE/);
+  });
+});
+
+/**
+ * Fake Vault with auth endpoints. Logins hand out `hvs.login-<n>` tokens with
+ * a `lease`-second TTL. Returns the log of requests and the token each used.
+ */
+function mockVaultAuth(vaultKey: Keypair, lease = 3600) {
+  const calls: { url: string; token: string | undefined }[] = [];
+  let logins = 0;
+
+  vi.mocked(axios.get).mockImplementation((async (url: string, opts: any) => {
+    calls.push({ url, token: opts?.headers?.['X-Vault-Token'] });
+    if (url.endsWith('/auth/token/lookup-self')) {
+      return { data: { data: { ttl: lease, renewable: true } } };
+    }
+    return {
+      data: {
+        data: {
+          type: 'ed25519',
+          latest_version: 1,
+          keys: { '1': { public_key: vaultKey.rawPublicKey().toString('base64') } },
+        },
+      },
+    };
+  }) as any);
+
+  vi.mocked(axios.post).mockImplementation((async (url: string, body: any, opts: any) => {
+    const token = opts?.headers?.['X-Vault-Token'];
+    calls.push({ url, token });
+    if (url.endsWith('/login')) {
+      logins += 1;
+      return {
+        data: {
+          auth: { client_token: `hvs.login-${logins}`, lease_duration: lease, renewable: true },
+        },
+      };
+    }
+    if (url.endsWith('/auth/token/renew-self')) {
+      return { data: { auth: { client_token: token, lease_duration: lease, renewable: true } } };
+    }
+    const signature = vaultKey.sign(Buffer.from(body.input, 'base64'));
+    return { data: { data: { signature: `vault:v1:${signature.toString('base64')}` } } };
+  }) as any);
+
+  return calls;
+}
+
+describe('VaultTransitSigner auth and token renewal', () => {
+  const START = new Date('2026-01-01T00:00:00Z').getTime();
+  let vaultKey: Keypair;
+  let secretIdFile: string;
+
+  const appRoleSigner = () =>
+    new VaultTransitSigner({
+      address: VAULT_ADDR,
+      keyName: KEY_NAME,
+      auth: { method: 'approle', roleId: 'role-abc', secretIdFile },
+    });
+  const callsTo = (calls: { url: string; token: string | undefined }[], suffix: string) =>
+    calls.filter((c) => c.url.endsWith(suffix));
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(START);
+    vaultKey = Keypair.random();
+    secretIdFile = join(mkdtempSync(join(tmpdir(), 'nodal-vault-')), 'secret-id');
+    writeFileSync(secretIdFile, 'secret-123\n');
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('requires a token or an auth method', () => {
+    expect(() => new VaultTransitSigner({ address: VAULT_ADDR, keyName: KEY_NAME })).toThrow(
+      /token or an auth method/
+    );
+  });
+
+  it('logs in with AppRole, reading the secret ID from its file', async () => {
+    const calls = mockVaultAuth(vaultKey);
+
+    expect(await appRoleSigner().publicKey()).toBe(vaultKey.publicKey());
+
+    expect(axios.post).toHaveBeenCalledWith(
+      `${VAULT_ADDR}/v1/auth/approle/login`,
+      { role_id: 'role-abc', secret_id: 'secret-123' },
+      expect.anything()
+    );
+    expect(calls.at(-1)).toEqual({
+      url: `${VAULT_ADDR}/v1/transit/keys/${KEY_NAME}`,
+      token: 'hvs.login-1',
+    });
+  });
+
+  it('logs in with Kubernetes auth on a custom mount', async () => {
+    const calls = mockVaultAuth(vaultKey);
+    const jwtFile = join(mkdtempSync(join(tmpdir(), 'nodal-vault-')), 'token');
+    writeFileSync(jwtFile, 'sa-jwt');
+    const signer = new VaultTransitSigner({
+      address: VAULT_ADDR,
+      keyName: KEY_NAME,
+      auth: { method: 'kubernetes', role: 'nodal-agent', jwtFile, mount: 'k8s-prod' },
+    });
+
+    expect(await signer.sign(Buffer.alloc(32))).toHaveLength(64);
+
+    expect(axios.post).toHaveBeenCalledWith(
+      `${VAULT_ADDR}/v1/auth/k8s-prod/login`,
+      { role: 'nodal-agent', jwt: 'sa-jwt' },
+      expect.anything()
+    );
+    expect(calls.at(-1)!.token).toBe('hvs.login-1');
+  });
+
+  it('renews the token once two thirds of its TTL have passed, before it expires', async () => {
+    const calls = mockVaultAuth(vaultKey, 3600);
+    const signer = appRoleSigner();
+
+    await signer.sign(Buffer.alloc(32));
+    vi.setSystemTime(START + 2_399_000);
+    await signer.sign(Buffer.alloc(32));
+    expect(callsTo(calls, '/auth/token/renew-self')).toHaveLength(0);
+
+    vi.setSystemTime(START + 2_401_000);
+    await signer.sign(Buffer.alloc(32));
+
+    expect(callsTo(calls, '/auth/token/renew-self')).toEqual([
+      { url: `${VAULT_ADDR}/v1/auth/token/renew-self`, token: 'hvs.login-1' },
+    ]);
+    // Renewed right before the sign request, without a second login.
+    const renewIndex = calls.findIndex((c) => c.url.endsWith('/auth/token/renew-self'));
+    expect(calls[renewIndex + 1]!.url).toBe(`${VAULT_ADDR}/v1/transit/sign/${KEY_NAME}`);
+    expect(callsTo(calls, '/login')).toHaveLength(1);
+
+    // The renewal restarts the clock: no further renewal until 2/3 of the new TTL.
+    vi.setSystemTime(START + 2_401_000 + 2_000_000);
+    await signer.sign(Buffer.alloc(32));
+    expect(callsTo(calls, '/auth/token/renew-self')).toHaveLength(1);
+  });
+
+  it('renews a static token using the TTL reported by lookup-self', async () => {
+    const calls = mockVaultAuth(vaultKey, 1800);
+    const signer = new VaultTransitSigner({
+      address: VAULT_ADDR,
+      token: VAULT_TOKEN,
+      keyName: KEY_NAME,
+    });
+
+    await signer.sign(Buffer.alloc(32));
+    expect(calls[0]).toEqual({
+      url: `${VAULT_ADDR}/v1/auth/token/lookup-self`,
+      token: VAULT_TOKEN,
+    });
+
+    vi.setSystemTime(START + 1_201_000);
+    await signer.sign(Buffer.alloc(32));
+
+    expect(callsTo(calls, '/auth/token/renew-self')).toEqual([
+      { url: `${VAULT_ADDR}/v1/auth/token/renew-self`, token: VAULT_TOKEN },
+    ]);
+  });
+
+  it('logs in again instead of renewing a token that has already expired', async () => {
+    const calls = mockVaultAuth(vaultKey, 3600);
+    const signer = appRoleSigner();
+
+    await signer.sign(Buffer.alloc(32));
+    vi.setSystemTime(START + 3_601_000);
+    await signer.sign(Buffer.alloc(32));
+
+    expect(callsTo(calls, '/auth/token/renew-self')).toHaveLength(0);
+    expect(callsTo(calls, '/login')).toHaveLength(2);
+    expect(calls.at(-1)!.token).toBe('hvs.login-2');
+  });
+
+  it('logs in again and retries once when Vault answers 403', async () => {
+    const calls = mockVaultAuth(vaultKey);
+    const fakeVault = vi.mocked(axios.post).getMockImplementation()!;
+    let rejected = false;
+    vi.mocked(axios.post).mockImplementation((async (url: string, body: any, opts: any) => {
+      if (url.includes('/transit/sign/') && !rejected) {
+        rejected = true;
+        calls.push({ url, token: opts?.headers?.['X-Vault-Token'] });
+        throw Object.assign(new Error('permission denied'), { response: { status: 403 } });
+      }
+      return fakeVault(url, body, opts);
+    }) as any);
+
+    expect(await appRoleSigner().sign(Buffer.alloc(32))).toHaveLength(64);
+
+    expect(callsTo(calls, '/login')).toHaveLength(2);
+    expect(callsTo(calls, `/transit/sign/${KEY_NAME}`).map((c) => c.token)).toEqual([
+      'hvs.login-1',
+      'hvs.login-2',
+    ]);
+  });
+
+  it('does not log in again on 403 when using a static token', async () => {
+    mockVaultAuth(vaultKey);
+    vi.mocked(axios.post).mockRejectedValue(
+      Object.assign(new Error('permission denied'), { response: { status: 403 } })
+    );
+    const signer = new VaultTransitSigner({
+      address: VAULT_ADDR,
+      token: VAULT_TOKEN,
+      keyName: KEY_NAME,
+    });
+
+    await expect(signer.sign(Buffer.alloc(32))).rejects.toThrow(/permission denied/);
   });
 });

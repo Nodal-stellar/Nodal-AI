@@ -1,7 +1,150 @@
+# .github/workflows/docs.yml
+#
+# Documentation deployment workflow for Nodal AI.
+#
+# Two jobs:
+#
+# 1. build-docs — triggered on every push to main and on every release tag
+#    (vX.Y.Z).  Builds the VitePress site and uploads the output as an artifact.
+#
+# 2. deploy-docs — triggered only after a successful build-docs run on main or
+#    a release tag.  Pushes the built site to the gh-pages branch so GitHub
+#    Pages serves it.
+#
+# When a release tag (vX.Y.Z) is pushed the workflow also:
+#   - Generates a "What's New in vX.Y.Z" page from the CHANGELOG.md entry for
+#     that version and commits it to docs/releases/ on main before building.
+#   - Copies the docs/releases/whats-new-X.Y.Z.md file into the built site so
+#     both the "next" and stable-release views are available.
+#
+# Versioning strategy (matches docs/.vitepress/config.ts):
+#   - /          → "next" docs (HEAD of main)
+#   - /releases/whats-new-X.Y.Z  → docs for that specific tag
+#
+# Permissions required:
+#   contents: write   (to commit the generated What's New page)
+#   pages: write      (to deploy to GitHub Pages)
+#   id-token: write   (OIDC for Pages)
+
 name: Docs
 
 on:
   push:
+    branches:
+      - main
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "docs/**"
+      - ".github/workflows/docs.yml"
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  # ── Job 1: Generate What's New page (release tags only) ─────────────────────
+  generate-whats-new:
+    name: Generate What's New page
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Extract version from tag
+        id: version
+        run: echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+
+      - name: Extract CHANGELOG section for this version
+        id: changelog
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          # Extract the section between ## [VERSION] and the next ## [
+          # Use awk to grab lines between the two headings
+          awk "/^## \[$VERSION\]/{flag=1; next} /^## \[/{flag=0} flag" CHANGELOG.md \
+            > /tmp/changelog-section.md
+          if [ ! -s /tmp/changelog-section.md ]; then
+            echo "No CHANGELOG entry found for v$VERSION — using placeholder"
+            echo "No detailed changelog entry for this version." > /tmp/changelog-section.md
+          fi
+
+      - name: Write What's New page
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          DATE=$(date -u +%Y-%m-%d)
+          OUTPUT="docs/releases/whats-new-${VERSION}.md"
+
+          cat > "$OUTPUT" << 'HEREDOC_END'
+          # What's New in v$VERSION ($DATE)
+
+          > Full diff: [v$VERSION changelog](https://github.com/Nodal-stellar/Nodal-AI/releases/tag/v$VERSION)
+          > · [All releases](./whats-new.md)
+
+          HEREDOC_END
+
+          # Inline the extracted CHANGELOG section
+          cat /tmp/changelog-section.md >> "$OUTPUT"
+
+          cat >> "$OUTPUT" << 'HEREDOC_END'
+
+          ---
+
+          ## Upgrade notes
+
+          See the [migration notes](./whats-new.md#migration-notes) for any breaking
+          changes introduced in this release.
+
+          ```bash
+          # Upgrade to this version
+          npm install stellar-agent-kit@$VERSION
+          ```
+          HEREDOC_END
+
+          # Use envsubst-style replacement for the version/date placeholders
+          sed -i "s/\$VERSION/$VERSION/g; s/\$DATE/$DATE/g" "$OUTPUT"
+
+          echo "Generated $OUTPUT"
+          cat "$OUTPUT"
+
+      - name: Commit What's New page to main
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add "docs/releases/whats-new-${VERSION}.md"
+          git commit -m "docs: generate What's New page for v${VERSION} [skip ci]" || \
+            echo "Nothing to commit"
+          git push origin HEAD:main
+
+  # ── Job 2: Build the VitePress site ─────────────────────────────────────────
+  build-docs:
+    name: Build docs
+    runs-on: ubuntu-latest
+    needs: [generate-whats-new]
+    if: always() && (needs.generate-whats-new.result == 'success' || needs.generate-whats-new.result == 'skipped')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Fetch all history so VitePress can display accurate last-updated dates
+          fetch-depth: 0
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
     branches: [main]
     paths:
       - 'docs/**'
@@ -111,6 +254,35 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Install VitePress
+        # VitePress is a dev dependency used only for doc builds; install it
+        # separately here so it doesn't bloat the main package.json.
+        run: npm install --no-save vitepress@^1.6.0
+
+      - name: Build VitePress site
+        run: npx vitepress build docs
+        env:
+          NODE_OPTIONS: "--max-old-space-size=4096"
+
+      - name: Upload built site artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/docs
+
+  # ── Job 3: Deploy to GitHub Pages ───────────────────────────────────────────
+  deploy-docs:
+    name: Deploy to GitHub Pages
+    runs-on: ubuntu-latest
+    needs: build-docs
+    # Only deploy on pushes to main or release tags — not on PRs
+    if: github.event_name == 'push'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
       - name: Run doctor script
         run: npm run doctor
 

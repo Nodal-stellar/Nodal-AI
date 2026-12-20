@@ -14,6 +14,11 @@
  * hash can be looked up on-chain (revealing the amount and both parties), set
  * OTEL_REDACT_TX_HASH=true when traces are exported somewhere public.
  *
+ * Outbound HTTP (#1021): webhook, x402 and anchor requests run through
+ * backend/utils/http.ts, which opens an `HTTP <METHOD> <host>` client span
+ * under the active span and sends its W3C `traceparent` header, so the trace
+ * continues in the facilitator or anchor.
+ *
  * Called once from backend/index.ts at startup.
  */
 

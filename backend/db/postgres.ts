@@ -65,7 +65,7 @@ async function withTransaction<T>(
 }
 
 const AUDIT_COLUMNS = `id, ts, "correlationId", "taskType", "txHash", "envelopeHash",
-  destination, asset, amount, "prevHash", hash`;
+  destination, asset, amount, "eventType", actor, detail, "prevHash", hash`;
 
 export class PostgresStorage implements Storage {
   readonly backend = 'postgres' as const;
@@ -153,18 +153,22 @@ export class PostgresStorage implements Storage {
       const inserted = await client.query(
         `INSERT INTO audit_log
            (ts, "correlationId", "taskType", "txHash", "envelopeHash",
-            destination, asset, amount, "prevHash", hash)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            destination, asset, amount, "eventType", actor, detail, "prevHash", hash)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          RETURNING ${AUDIT_COLUMNS}`,
         [
           entry.ts,
           entry.correlationId ?? null,
           entry.taskType,
-          entry.txHash ?? null,
+          // Decision entries (#1022) have no transaction; the column is NOT NULL.
+          entry.txHash ?? '',
           entry.envelopeHash ?? null,
           entry.destination ?? null,
           entry.asset ?? null,
           entry.amount ?? null,
+          entry.eventType ?? 'tx_signed',
+          entry.actor ?? null,
+          entry.detail ?? null,
           prevHash,
           hash,
         ]
@@ -187,11 +191,14 @@ export class PostgresStorage implements Storage {
       ts: r.ts,
       correlationId: r.correlationId ?? undefined,
       taskType: r.taskType,
-      txHash: r.txHash ?? undefined,
+      txHash: r.txHash || undefined,
       envelopeHash: r.envelopeHash ?? undefined,
       destination: r.destination ?? undefined,
       asset: r.asset ?? undefined,
       amount: r.amount ?? undefined,
+      eventType: r.eventType,
+      actor: r.actor ?? undefined,
+      detail: r.detail ?? undefined,
       prevHash: r.prevHash,
       hash: r.hash,
     };

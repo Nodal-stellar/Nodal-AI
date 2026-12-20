@@ -10,6 +10,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import Database from 'better-sqlite3';
 import { _setDb, loadAgentState } from '../backend/persistence';
 import { dispatchWebhook } from '../backend/webhook';
+import { alertAgentPaused, alertAgentResumed } from '../backend/alerts';
 import {
   _resetKillSwitch,
   isPaused,
@@ -29,6 +30,11 @@ vi.mock('../backend/config', () => ({
 
 vi.mock('../backend/webhook', () => ({
   dispatchWebhook: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock('../backend/alerts', () => ({
+  alertAgentPaused: vi.fn(),
+  alertAgentResumed: vi.fn(),
 }));
 
 describe('kill switch', () => {
@@ -102,6 +108,22 @@ describe('kill switch', () => {
     pauseAgent();
 
     expect(dispatchWebhook).toHaveBeenCalledTimes(1);
+  });
+
+  it('raises one agent_paused alert on pause and one agent_resumed alert on resume (#1019)', () => {
+    pauseAgent('incident #42');
+    pauseAgent('again');
+
+    expect(alertAgentPaused).toHaveBeenCalledTimes(1);
+    expect(alertAgentPaused).toHaveBeenCalledWith('incident #42');
+    expect(alertAgentResumed).not.toHaveBeenCalled();
+
+    resumeAgent('fixed');
+    resumeAgent();
+
+    expect(alertAgentResumed).toHaveBeenCalledTimes(1);
+    expect(alertAgentResumed).toHaveBeenCalledWith('fixed');
+    expect(alertAgentPaused).toHaveBeenCalledTimes(1);
   });
 });
 

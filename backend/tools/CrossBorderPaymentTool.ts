@@ -27,6 +27,7 @@ import { withBackoffGuard } from '../network';
 import { withRetry } from '../rpc_client';
 import { createAgentSigner, Signer } from '../signer';
 import { createLogger } from '../utils/logger';
+import { tracedFetch } from '../utils/http';
 import { stellarPublicKeySchema } from '../utils/stellarSchemas';
 import { toStroops } from '../utils/amount';
 import { StellarIdentityTool } from './StellarIdentityTool';
@@ -564,7 +565,7 @@ export class CrossBorderPaymentTool {
     body?: Record<string, unknown>
   ): Promise<T> {
     const send = () =>
-      fetch(url, {
+      tracedFetch(url, {
         method,
         headers: {
           Accept: 'application/json',

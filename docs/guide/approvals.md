@@ -1,3 +1,7 @@
+---
+description: "Human approval for agent payments."
+---
+
 # Approvals
 
 An approval holds a value-moving task until a person accepts or refuses it. The

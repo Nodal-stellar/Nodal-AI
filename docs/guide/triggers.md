@@ -1,3 +1,7 @@
+---
+description: "Run agent tasks when Stellar payments or contract events arrive."
+---
+
 # Triggers
 
 ::: warning Experimental

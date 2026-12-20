@@ -1,3 +1,7 @@
+---
+description: "Every way an LLM, MCP client or event can cause a payment, and the controls that apply."
+---
+
 # AI Payment Safety
 
 An LLM, an MCP client, or an on-chain event can each cause the agent to sign a

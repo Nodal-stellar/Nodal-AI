@@ -1,3 +1,7 @@
+---
+description: "MPP Charge and MPP Session payments in Nodal AI."
+---
+
 # MPP Payments
 
 [MPP](https://paymentauth.org/draft-stellar-charge-00) (Machine Payments Protocol)

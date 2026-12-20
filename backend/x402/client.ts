@@ -48,6 +48,7 @@
  */
 
 import { Asset, xdr } from '@stellar/stellar-sdk';
+import { tracedFetch } from '../utils/http';
 
 // Shared HTTP fetch helper with configurable timeout.
 export interface HttpFetchOptions {
@@ -67,7 +68,7 @@ export async function httpFetch(url: string, options: HttpFetchOptions = {}): Pr
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal });
+    const response = await tracedFetch(url, { ...init, signal: controller.signal });
     clearTimeout(timeout);
     return response;
   } catch (err) {
@@ -83,6 +84,7 @@ import type { ClientStellarSigner, RpcConfig } from '@x402/stellar';
 
 import { config, MAINNET_SPENDING_CAP } from '../config';
 import { createLogger } from '../utils/logger';
+import { x402PaymentsTotal } from '../metrics';
 import { fromStroops, toStroops, tryToStroops } from '../utils/amount';
 import { toCaip2 } from '../network';
 import { assetKeyForPaymentAsset, spendingTracker } from '../spending_tracker';
@@ -507,7 +509,7 @@ export class X402FetchClient {
     assertOriginAllowed(new URL(urlStr));
 
     // ── 1. Probe request ─────────────────────────────────────────────────────
-    const probeResponse = await globalThis.fetch(urlStr, replayInit);
+    const probeResponse = await tracedFetch(urlStr, replayInit);
 
     if (probeResponse.status !== 402) {
       return { response: probeResponse };
@@ -559,6 +561,7 @@ export class X402FetchClient {
       paymentPayload = await this.httpClient.createPaymentPayload(paymentRequired);
     } catch (err) {
       spendingTracker.release(reservationId);
+      x402PaymentsTotal.inc({ result: 'failed' });
       // Keep the typed error so the caller can tell an RPC outage (retryable)
       // from other signing failures.
       if (err instanceof RpcUnavailableError) throw err;
@@ -570,7 +573,7 @@ export class X402FetchClient {
     // ── 7. Encode PAYMENT header and retry ────────────────────────────────────
     const paymentHeaders = this.httpClient.encodePaymentSignatureHeader(paymentPayload);
 
-    const paidResponse = await globalThis.fetch(urlStr, {
+    const paidResponse = await tracedFetch(urlStr, {
       ...replayInit,
       headers: {
         ...(replayInit?.headers as Record<string, string> | undefined),
@@ -595,6 +598,7 @@ export class X402FetchClient {
     // then errors, so commit on settlement independent of the HTTP status.
     const settled = settlement?.success === true || !!settlement?.transaction;
 
+    x402PaymentsTotal.inc({ result: settled ? 'settled' : 'failed' });
     if (settled) {
       spendingTracker.commit(reservationId);
       log.info(
