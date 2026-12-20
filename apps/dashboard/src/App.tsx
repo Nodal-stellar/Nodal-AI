@@ -1,6 +1,8 @@
 import { useState, useEffect } from 'react';
 import axios from 'axios';
 import './App.css';
+import { enablePush, clearOfflineData } from './pwa';
+import RunTrace from './RunTrace';
 
 interface SpendingStatus {
   total: number;
@@ -19,6 +21,7 @@ interface Approval {
 }
 
 interface TaskResult {
+  correlationId?: string;
   timestamp: string;
   taskType: string;
   success: boolean;
@@ -47,6 +50,7 @@ function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [spending, setSpending] = useState<SpendingStatus | null>(null);
   const [approvals, setApprovals] = useState<Approval[]>([]);
+  const [traceId, setTraceId] = useState<string | null>(null);
   const [tasks, setTasks] = useState<TaskResult[]>([]);
   const [paused, setPaused] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<'disconnected' | 'connecting' | 'connected'>(
@@ -204,6 +208,10 @@ function App() {
 
   // Approve/Deny approval
   const handleApproval = async (id: string, decision: 'approve' | 'deny') => {
+    // One tap on a phone is easy to mis-hit: ask before anything moves.
+    const item = approvals.find((x) => x.id === id);
+    const what = item ? `${item.taskType} ${item.amount}` : 'this payment';
+    if (!window.confirm(`${decision === 'approve' ? 'Approve' : 'Deny'} ${what}?`)) return;
     try {
       const headers = apiToken ? { Authorization: `Bearer ${apiToken}` } : {};
       await axios.post(`${apiUrl}/approvals/${id}`, { decision }, { headers });
@@ -339,6 +347,16 @@ function App() {
         {/* Pending Approvals */}
         <div className="card card-full">
           <h2>Pending Approvals ({approvals.length})</h2>
+          <button
+            type="button"
+            onClick={() =>
+              enablePush(apiUrl, apiToken)
+                .then(() => setError(''))
+                .catch((e) => setError(e instanceof Error ? e.message : 'Could not enable notifications'))
+            }
+          >
+            Notify me of new approvals
+          </button>
           {approvals.length === 0 ? (
             <p className="empty-state">No pending approvals</p>
           ) : (
@@ -365,12 +383,19 @@ function App() {
                     >
                       Deny
                     </button>
+                    <button onClick={() => setTraceId(approval.id)} className="btn btn-sm">
+                      Trace
+                    </button>
                   </div>
                 </div>
               ))}
             </div>
           )}
         </div>
+
+        {traceId && (
+          <RunTrace apiUrl={apiUrl} token={apiToken} traceId={traceId} onClose={() => setTraceId(null)} />
+        )}
 
         {/* Task History */}
         <div className="card card-full">
@@ -389,6 +414,11 @@ function App() {
                     {task.success ? '✓ Success' : '✗ Failed'}
                   </div>
                   {task.error && <div className="task-error">{task.error}</div>}
+                  {task.correlationId && (
+                    <button onClick={() => setTraceId(task.correlationId!)} className="btn btn-sm">
+                      Trace
+                    </button>
+                  )}
                 </div>
               ))}
             </div>

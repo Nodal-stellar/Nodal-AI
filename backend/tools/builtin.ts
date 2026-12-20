@@ -43,6 +43,7 @@ import { NetworkStatusTool } from './NetworkStatusTool';
 import { OfferBookTool, OfferBookInputSchema } from './OfferBookTool';
 import { SorobanStorageTool, SorobanStorageInputSchema } from './SorobanStorageTool';
 import { ClaimableBalanceTool, ClaimableBalanceInputSchema } from './ClaimableBalanceTool';
+import { LendingTool, LendingInputSchema } from './LendingTool';
 
 /** Identity helper that lets TypeScript infer `I` from `inputSchema` per entry. */
 function defineTool<I, O>(tool: AgentTool<I, O>): AgentTool<I, O> {
@@ -88,6 +89,7 @@ export function createBuiltinTools(signer: Signer = createAgentSigner()): AgentT
   const offerBookTool = new OfferBookTool();
   const sorobanStorageTool = new SorobanStorageTool();
   const claimableBalanceTool = new ClaimableBalanceTool(signer);
+  const lendingTool = new LendingTool(signer);
 
   return [
     defineTool({
@@ -266,6 +268,15 @@ export function createBuiltinTools(signer: Signer = createAgentSigner()): AgentT
       inputSchema: SwapInputSchema,
       valueMoving: true,
       execute: (input) => swapTool.execute(input),
+    }),
+    defineTool({
+      name: 'lend',
+      description:
+        'Supply to or withdraw from an allow-listed Blend lending pool, or rebalance back to ' +
+        'a spending floor. Disabled unless LENDING_ENABLED=true; see docs/guide/lending.md.',
+      inputSchema: LendingInputSchema,
+      valueMoving: true,
+      execute: (input, ctx) => lendingTool.execute(input, ctx.assertWithinSpendingLimit),
     }),
     defineTool({
       name: 'account_history',

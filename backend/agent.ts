@@ -737,6 +737,7 @@ export const VALUE_MOVING_TASK_TYPES: ReadonlySet<TaskType> = new Set<TaskType>(
   'sponsored_account',
   'soroban_deploy',
   'swap',
+  'lend',
   'set_options',
   'cross_border_payment',
   'claimable_balance',

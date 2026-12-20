@@ -1,0 +1,13 @@
+{
+  "name": "Nodal approvals",
+  "short_name": "Nodal",
+  "description": "Review and approve held agent payments.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#1d4ed8",
+  "icons": [
+    { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
