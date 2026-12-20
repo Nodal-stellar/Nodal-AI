@@ -107,6 +107,7 @@ import { X402FetchClient, type X402FetchResult } from './x402/client';
 import { X402HoldError, holdOverrides, type X402Guard } from './x402/guards';
 import { CatalogGuard, serviceCatalog } from './x402/serviceCatalog';
 import { X402FetchTool } from './tools/X402FetchTool';
+import { PolicyChangeTool } from './tools/PolicyChangeTool';
 import type { AgentTool, ToolContext } from './tools/AgentTool';
 import { createBuiltinTools } from './tools/builtin';
 import { queueDepth, recordTask } from './metrics';
@@ -720,6 +721,13 @@ export interface AgentResult {
 }
 
 /**
+ * Tasks that are ALWAYS held for human approval, whatever the thresholds say
+ * and whoever submits them (chat, planner, MCP, API). They change the agent's
+ * own safety rules, so they must never apply on their own.
+ */
+export const ALWAYS_APPROVAL_TASK_TYPES: ReadonlySet<TaskType> = new Set<TaskType>(['policy_change']);
+
+/**
  * Tasks that sign and submit a transaction from the agent account. These are
  * halted while the kill switch is engaged; every other task is read-only and
  * keeps working.
@@ -965,6 +973,7 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
     }
     // Runs held x402 payments after approval, and x402 fetches asked for directly.
     this.registerTool(new X402FetchTool(() => this.getX402Client()));
+    this.registerTool(new PolicyChangeTool());
     // Service catalog (#1167): pays catalog matches within budget, holds the rest.
     serviceCatalog.load();
     this.x402Guards.push(new CatalogGuard(serviceCatalog));
@@ -1307,7 +1316,7 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
   private holdForApproval(task: AgentTask, correlationId: string): AgentResult | null {
     let amount = taskAmount(task);
     let exceeded: ExceededApprovalThreshold | null = null;
-    if (task.requireApproval) {
+    if (task.requireApproval || ALWAYS_APPROVAL_TASK_TYPES.has(task.type)) {
       amount = amount ?? '0';
     } else {
       if (config.APPROVAL_THRESHOLD === undefined) return null;
@@ -1439,6 +1448,14 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
     const approval = getPendingApproval(id);
     if (!approval) return null;
     const decidedBy = approver ?? 'admin';
+
+    // A policy change can name the one approver allowed to approve it (#1169).
+    if (approval.taskType === 'policy_change') {
+      const required = (approval.payload as { approver?: unknown } | null)?.approver;
+      if (typeof required === 'string' && required !== decidedBy) {
+        throw new PolicyViolationError(`This policy change can only be approved by "${required}"`);
+      }
+    }
 
     if (this.needsMultipleApprovers(approval)) {
       const voteCount = recordApprovalVote(id, decidedBy);
@@ -1773,7 +1790,10 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
           assertDestinationsAllowed(task);
         }
 
-        if (VALUE_MOVING_TASK_TYPES.has(task.type) && !this.approvedTasks.has(task)) {
+        if (
+          (VALUE_MOVING_TASK_TYPES.has(task.type) || ALWAYS_APPROVAL_TASK_TYPES.has(task.type)) &&
+          !this.approvedTasks.has(task)
+        ) {
           const held = this.holdForApproval(task, correlationId);
           if (held) return held;
         }
