@@ -104,6 +104,9 @@ import {
   StorageChangeEvent,
 } from './tools/ContractStorageWatcherTool';
 import { X402FetchClient, type X402FetchResult } from './x402/client';
+import { X402HoldError, holdOverrides, type X402Guard } from './x402/guards';
+import { X402FetchTool } from './tools/X402FetchTool';
+import { PriceSpikeGuard } from './x402/priceSpikeGuard';
 import type { AgentTool, ToolContext } from './tools/AgentTool';
 import { createBuiltinTools } from './tools/builtin';
 import { queueDepth, recordTask } from './metrics';
@@ -870,6 +873,8 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
   private x402Tool: X402PaymentTool;
   /** x402 v2 fetch client — created lazily on first fetchPaid() call. */
   private _x402FetchClient: X402FetchClient | null = null;
+  /** Guards consulted before every x402 payment (service catalog, price-spike, ...). */
+  protected readonly x402Guards: X402Guard[] = [];
   private accountInfoTool: AccountInfoTool;
   private trustlineTool: TrustlineTool;
   private multiSigTool: MultiSigPaymentTool;
@@ -958,6 +963,10 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
     for (const tool of createBuiltinTools(this.signer)) {
       this.registerTool(tool);
     }
+    // Runs held x402 payments after approval, and x402 fetches asked for directly.
+    this.registerTool(new X402FetchTool(() => this.getX402Client()));
+    // Price-spike guard (#1157): hold a quote far above what the route usually charges.
+    this.x402Guards.push(new PriceSpikeGuard());
 
     // ── Register event listeners — every registration is mirrored in destroy() ──
     const onError = (err: Error) => {
@@ -1132,10 +1141,43 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
    * @returns Response and optional `SettleResponse` from the PAYMENT-RESPONSE header.
    */
   async fetchPaid(url: string | URL, init?: RequestInit): Promise<X402FetchResult> {
-    if (!this._x402FetchClient) {
-      this._x402FetchClient = new X402FetchClient(this.signer);
+    try {
+      return await this.getX402Client().fetch(url, init);
+    } catch (err) {
+      // A guard held the payment: record it as a pending approval so an
+      // operator can allow it once, and tell the caller which approval it is.
+      if (err instanceof X402HoldError) err.approvalId = this.holdX402Payment(err, init);
+      throw err;
     }
-    return this._x402FetchClient.fetch(url, init);
+  }
+
+  /** The shared x402 client, created on first use with the agent's guards. */
+  private getX402Client(): X402FetchClient {
+    if (!this._x402FetchClient) {
+      this._x402FetchClient = new X402FetchClient(this.signer, { guards: this.x402Guards });
+    }
+    return this._x402FetchClient;
+  }
+
+  /** Turn a guard hold into a pending approval of an `x402_fetch` task. */
+  private holdX402Payment(err: X402HoldError, init?: RequestInit): string | undefined {
+    const headers: Record<string, string> = {};
+    if (init?.headers && !(init.headers instanceof Headers) && !Array.isArray(init.headers)) {
+      for (const [k, v] of Object.entries(init.headers)) if (typeof v === 'string') headers[k] = v;
+    }
+    const task: AgentTask = {
+      type: 'x402_fetch',
+      payload: {
+        url: err.context.url,
+        method: init?.method ?? 'GET',
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
+        ...(typeof init?.body === 'string' ? { body: init.body } : {}),
+        guard: err.guard,
+        reason: err.reason,
+      },
+      requireApproval: true,
+    };
+    return this.holdForApproval(task, randomUUID())?.approvalId;
   }
 
   /**
@@ -1431,6 +1473,12 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
       ...(approval.correlationId ? { correlationId: approval.correlationId } : {}),
     };
     this.approvedTasks.add(task);
+    // Approving a held x402 payment lets the next payment to that URL past the
+    // guards exactly once; the guards stay on for everything else.
+    if (approval.taskType === 'x402_fetch') {
+      const url = (approval.payload as { url?: unknown } | null)?.url;
+      if (typeof url === 'string') holdOverrides.grantOnce(url);
+    }
     const result = await this.run(task);
     return { approval: getPendingApproval(id) ?? approval, result };
   }
