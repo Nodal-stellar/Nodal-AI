@@ -368,6 +368,11 @@ We are committed to providing a welcoming and inclusive environment for all cont
 
 ---
 
+## Community
+
+Chat, the monthly call and the community rules are described in
+[docs/community/index.md](docs/community/index.md).
+
 ## Questions?
 
 Ask in [Discussions](https://github.com/Nodal-stellar/Nodal-AI/discussions) under **Q&A**. Share what you built in **Show and tell**, and early ideas in **Ideas**. Use issues for bugs and concrete feature requests.

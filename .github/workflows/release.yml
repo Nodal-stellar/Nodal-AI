@@ -236,6 +236,9 @@ jobs:
           # Categories and contributor credits (incl. "New Contributors")
           # come from .github/release.yml.
           generate_release_notes: true
+          # Shown above the generated notes.
+          body: |
+            Questions or feedback? Join the [Nodal AI community](https://nodal-stellar.github.io/Nodal-AI/community/).
           files: |
             contracts/escrow/target/wasm32-unknown-unknown/release/stellar_payfi_escrow.wasm
             contracts/escrow/target/wasm32-unknown-unknown/release/stellar_payfi_escrow.wasm.sha256
