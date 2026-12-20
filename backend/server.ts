@@ -39,6 +39,7 @@ import { handleError } from "./middleware/error_handler";
 import { createLogger } from "./utils/logger";
 import { approvalStore } from "./approval_store";
 import { handleCatalogRequest, isCatalogRequest } from "./x402/catalogApi";
+import { handleOfflineRequest, isOfflineRequest } from "./offline/offlineApi";
 import type { PayFiAgent } from "./agent";
 
 const log = createLogger("health-server");
@@ -390,6 +391,15 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
         'Content-Length': Buffer.byteLength(body),
       });
       res.end(body);
+      return;
+    }
+
+    // ── /offline: air-gapped signing export and import (#1170) ────────────
+    if (isOfflineRequest(req)) {
+      void handleOfflineRequest(req, res, {
+        authenticated: isAuthenticated(req),
+        readJson: () => readJsonBody(req),
+      });
       return;
     }
 

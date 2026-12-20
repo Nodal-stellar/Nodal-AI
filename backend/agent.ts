@@ -108,6 +108,7 @@ import { X402HoldError, holdOverrides, type X402Guard } from './x402/guards';
 import { CatalogGuard, serviceCatalog } from './x402/serviceCatalog';
 import { X402FetchTool } from './tools/X402FetchTool';
 import { PolicyChangeTool } from './tools/PolicyChangeTool';
+import { offlineSigning } from './offline/offlineSigning';
 import type { AgentTool, ToolContext } from './tools/AgentTool';
 import { createBuiltinTools } from './tools/builtin';
 import { queueDepth, recordTask } from './metrics';
@@ -974,6 +975,7 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
     // Runs held x402 payments after approval, and x402 fetches asked for directly.
     this.registerTool(new X402FetchTool(() => this.getX402Client()));
     this.registerTool(new PolicyChangeTool());
+    offlineSigning.load();
     // Service catalog (#1167): pays catalog matches within budget, holds the rest.
     serviceCatalog.load();
     this.x402Guards.push(new CatalogGuard(serviceCatalog));
