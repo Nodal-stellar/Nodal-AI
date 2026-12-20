@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nodal-stellar.github.io/Nodal-AI/schemas/webhook/task-result.json",
+  "title": "TaskResultEvent",
+  "description": "Delivered after every agent task: the AgentResult of the task. There is no \"event\" field; the task type is in \"taskType\".",
+  "type": "object",
+  "properties": {
+    "success": {
+      "type": "boolean"
+    },
+    "taskType": {
+      "type": "string",
+      "description": "Task type, e.g. stellar_payment."
+    },
+    "data": {
+      "description": "Task-specific result data (for example txHash and ledger)."
+    },
+    "error": {
+      "type": "string"
+    },
+    "errorType": {
+      "type": "string",
+      "description": "Machine-readable error category."
+    },
+    "statusCode": {
+      "type": "integer"
+    },
+    "correlationId": {
+      "type": "string"
+    },
+    "approvalId": {
+      "type": "string",
+      "description": "Set when the task was held for approval instead of executed."
+    },
+    "pendingApproval": {
+      "type": "boolean"
+    },
+    "durationMs": {
+      "type": "number"
+    },
+    "sequenceIndex": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "success",
+    "taskType"
+  ],
+  "additionalProperties": true
+}
