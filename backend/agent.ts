@@ -108,6 +108,7 @@ import { X402HoldError, holdOverrides, type X402Guard } from './x402/guards';
 import { X402FetchTool } from './tools/X402FetchTool';
 import { PriceSpikeGuard } from './x402/priceSpikeGuard';
 import { extractPayments, payeeTrust } from './payee_trust';
+import { usdLimiter, type UsdCheck } from './pricing/usdLimiter';
 import type { AgentTool, ToolContext } from './tools/AgentTool';
 import { createBuiltinTools } from './tools/builtin';
 import { queueDepth, recordTask } from './metrics';
@@ -1772,6 +1773,7 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
       // Spending reservations taken for this run (#729): committed once the
       // tool succeeds, released if anything before that throws.
       let reservationIds: string[] = [];
+      let usdReservation: string | null = null;
       try {
         if (VALUE_MOVING_TASK_TYPES.has(task.type) && isPaused()) {
           throw new AgentPausedError(
@@ -1783,15 +1785,24 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
           assertDestinationsAllowed(task);
         }
 
+        // USD limit across all assets (#1158). Over the limit throws; a missing or
+        // stale price comes back as a hold reason, so the task is never paid unchecked.
+        let usdCheck: UsdCheck | null = null;
+        if (VALUE_MOVING_TASK_TYPES.has(task.type)) {
+          usdCheck = await usdLimiter.check(taskSpends(task));
+        }
+
         if (VALUE_MOVING_TASK_TYPES.has(task.type) && !this.approvedTasks.has(task)) {
           // Payee trust (#1156): a first payment to a new or flagged payee is held, with the reasons.
           const reasons = await payeeTrust.assess(extractPayments(task.type, task.payload));
+          if (usdCheck?.hold) reasons.push(usdCheck.hold);
           if (reasons.length > 0) this.holdReasons.set(task, reasons);
           const held = this.holdForApproval(task, correlationId);
           if (held) return held;
         }
 
         reservationIds = reserveTaskSpends(task);
+        if (usdCheck?.usd !== undefined) usdReservation = usdLimiter.reserve(usdCheck.usd);
 
         let data: unknown;
 
@@ -1960,6 +1971,8 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
 
         for (const id of reservationIds) spendingTracker.commit(id);
         reservationIds = [];
+        if (usdReservation) usdLimiter.commit(usdReservation);
+        usdReservation = null;
         payeeTrust.recordPayment(extractPayments(task.type, task.payload).map((p) => p.destination));
 
         // ── Persist successful result with duration ───────────────────────────────
@@ -2000,6 +2013,8 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
       } catch (err) {
         for (const id of reservationIds) spendingTracker.release(id);
         reservationIds = [];
+        if (usdReservation) usdLimiter.release(usdReservation);
+        usdReservation = null;
         const safe = redactSecretString(describeError(err));
         const sanitized = sanitizePayload(task.payload);
         taskLog.error(
