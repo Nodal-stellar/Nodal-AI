@@ -8,6 +8,7 @@ Where to ask, share and get involved with Nodal AI.
 | Show what I built | [Discord `#showcase`](discord.md) or the [Built with Nodal gallery](https://nodal-stellar.github.io/Nodal-AI/showcase) |
 | Contribute code or docs | [CONTRIBUTING.md](https://github.com/Nodal-stellar/Nodal-AI/blob/main/CONTRIBUTING.md) and `#contributors` |
 | Work on Stellar Wave issues | `#stellar-wave` |
+| See contributor points | The [leaderboard](leaderboard.md) |
 | See demos and roadmap news | The [monthly community call](calls.md) |
 | Report a security issue | **Not in chat.** Use the [private advisory form](https://github.com/Nodal-stellar/Nodal-AI/security/advisories/new) |
 
