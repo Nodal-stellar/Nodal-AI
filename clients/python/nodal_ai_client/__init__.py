@@ -24,6 +24,14 @@ wrap this client as a LangChain tool.
 """
 
 from .client import NodalAIClient, NodalAIClientError, NodalAIAuthError
+from .webhooks import (
+    AgentStateEvent,
+    ChannelExpiredEvent,
+    TaskResultEvent,
+    WebhookEvent,
+    WebhookVerificationError,
+    verify_and_parse,
+)
 from .models import (
     HealthResponse,
     HealthStatus,

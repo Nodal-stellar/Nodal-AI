@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nodal-stellar.github.io/Nodal-AI/schemas/webhook/agent-state.json",
+  "title": "AgentStateEvent",
+  "description": "Delivered when an operator pauses or resumes the agent (kill switch).",
+  "type": "object",
+  "properties": {
+    "event": {
+      "enum": [
+        "agent.paused",
+        "agent.resumed"
+      ]
+    },
+    "paused": {
+      "type": "boolean"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "required": [
+    "event",
+    "paused",
+    "timestamp"
+  ],
+  "additionalProperties": true
+}

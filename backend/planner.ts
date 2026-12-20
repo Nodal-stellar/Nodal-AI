@@ -50,6 +50,16 @@ const TOOL_SCHEMAS = {
       simulateOnly: z.boolean().optional(),
     }),
   },
+  policy_change: {
+    name: 'policy_change',
+    description:
+      'Propose a change to the safety policy (limits, approval thresholds, destination lists). Always needs human approval; use only when the user explicitly asks to change a limit or rule.',
+    inputSchema: z.object({
+      patch: z.record(z.string(), z.unknown()),
+      reason: z.string().max(500).optional(),
+      approver: z.string().optional(),
+    }),
+  },
   soroban_query: {
     name: 'soroban_query',
     description: 'Read-only query to a Soroban contract',

@@ -104,6 +104,11 @@ import {
   StorageChangeEvent,
 } from './tools/ContractStorageWatcherTool';
 import { X402FetchClient, type X402FetchResult } from './x402/client';
+import { X402HoldError, holdOverrides, type X402Guard } from './x402/guards';
+import { CatalogGuard, serviceCatalog } from './x402/serviceCatalog';
+import { X402FetchTool } from './tools/X402FetchTool';
+import { PolicyChangeTool } from './tools/PolicyChangeTool';
+import { offlineSigning } from './offline/offlineSigning';
 import type { AgentTool, ToolContext } from './tools/AgentTool';
 import { createBuiltinTools } from './tools/builtin';
 import { queueDepth, recordTask } from './metrics';
@@ -717,6 +722,13 @@ export interface AgentResult {
 }
 
 /**
+ * Tasks that are ALWAYS held for human approval, whatever the thresholds say
+ * and whoever submits them (chat, planner, MCP, API). They change the agent's
+ * own safety rules, so they must never apply on their own.
+ */
+export const ALWAYS_APPROVAL_TASK_TYPES: ReadonlySet<TaskType> = new Set<TaskType>(['policy_change']);
+
+/**
  * Tasks that sign and submit a transaction from the agent account. These are
  * halted while the kill switch is engaged; every other task is read-only and
  * keeps working.
@@ -870,6 +882,8 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
   private x402Tool: X402PaymentTool;
   /** x402 v2 fetch client — created lazily on first fetchPaid() call. */
   private _x402FetchClient: X402FetchClient | null = null;
+  /** Guards consulted before every x402 payment (service catalog, price-spike, ...). */
+  protected readonly x402Guards: X402Guard[] = [];
   private accountInfoTool: AccountInfoTool;
   private trustlineTool: TrustlineTool;
   private multiSigTool: MultiSigPaymentTool;
@@ -958,6 +972,13 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
     for (const tool of createBuiltinTools(this.signer)) {
       this.registerTool(tool);
     }
+    // Runs held x402 payments after approval, and x402 fetches asked for directly.
+    this.registerTool(new X402FetchTool(() => this.getX402Client()));
+    this.registerTool(new PolicyChangeTool());
+    offlineSigning.load();
+    // Service catalog (#1167): pays catalog matches within budget, holds the rest.
+    serviceCatalog.load();
+    this.x402Guards.push(new CatalogGuard(serviceCatalog));
 
     // ── Register event listeners — every registration is mirrored in destroy() ──
     const onError = (err: Error) => {
@@ -1132,10 +1153,43 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
    * @returns Response and optional `SettleResponse` from the PAYMENT-RESPONSE header.
    */
   async fetchPaid(url: string | URL, init?: RequestInit): Promise<X402FetchResult> {
-    if (!this._x402FetchClient) {
-      this._x402FetchClient = new X402FetchClient(this.signer);
+    try {
+      return await this.getX402Client().fetch(url, init);
+    } catch (err) {
+      // A guard held the payment: record it as a pending approval so an
+      // operator can allow it once, and tell the caller which approval it is.
+      if (err instanceof X402HoldError) err.approvalId = this.holdX402Payment(err, init);
+      throw err;
     }
-    return this._x402FetchClient.fetch(url, init);
+  }
+
+  /** The shared x402 client, created on first use with the agent's guards. */
+  private getX402Client(): X402FetchClient {
+    if (!this._x402FetchClient) {
+      this._x402FetchClient = new X402FetchClient(this.signer, { guards: this.x402Guards });
+    }
+    return this._x402FetchClient;
+  }
+
+  /** Turn a guard hold into a pending approval of an `x402_fetch` task. */
+  private holdX402Payment(err: X402HoldError, init?: RequestInit): string | undefined {
+    const headers: Record<string, string> = {};
+    if (init?.headers && !(init.headers instanceof Headers) && !Array.isArray(init.headers)) {
+      for (const [k, v] of Object.entries(init.headers)) if (typeof v === 'string') headers[k] = v;
+    }
+    const task: AgentTask = {
+      type: 'x402_fetch',
+      payload: {
+        url: err.context.url,
+        method: init?.method ?? 'GET',
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
+        ...(typeof init?.body === 'string' ? { body: init.body } : {}),
+        guard: err.guard,
+        reason: err.reason,
+      },
+      requireApproval: true,
+    };
+    return this.holdForApproval(task, randomUUID())?.approvalId;
   }
 
   /**
@@ -1264,7 +1318,7 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
   private holdForApproval(task: AgentTask, correlationId: string): AgentResult | null {
     let amount = taskAmount(task);
     let exceeded: ExceededApprovalThreshold | null = null;
-    if (task.requireApproval) {
+    if (task.requireApproval || ALWAYS_APPROVAL_TASK_TYPES.has(task.type)) {
       amount = amount ?? '0';
     } else {
       if (config.APPROVAL_THRESHOLD === undefined) return null;
@@ -1397,6 +1451,14 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
     if (!approval) return null;
     const decidedBy = approver ?? 'admin';
 
+    // A policy change can name the one approver allowed to approve it (#1169).
+    if (approval.taskType === 'policy_change') {
+      const required = (approval.payload as { approver?: unknown } | null)?.approver;
+      if (typeof required === 'string' && required !== decidedBy) {
+        throw new PolicyViolationError(`This policy change can only be approved by "${required}"`);
+      }
+    }
+
     if (this.needsMultipleApprovers(approval)) {
       const voteCount = recordApprovalVote(id, decidedBy);
       const votes = getApprovalVotes(id);
@@ -1431,6 +1493,12 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
       ...(approval.correlationId ? { correlationId: approval.correlationId } : {}),
     };
     this.approvedTasks.add(task);
+    // Approving a held x402 payment lets the next payment to that URL past the
+    // guards exactly once; the guards stay on for everything else.
+    if (approval.taskType === 'x402_fetch') {
+      const url = (approval.payload as { url?: unknown } | null)?.url;
+      if (typeof url === 'string') holdOverrides.grantOnce(url);
+    }
     const result = await this.run(task);
     return { approval: getPendingApproval(id) ?? approval, result };
   }
@@ -1724,7 +1792,10 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
           assertDestinationsAllowed(task);
         }
 
-        if (VALUE_MOVING_TASK_TYPES.has(task.type) && !this.approvedTasks.has(task)) {
+        if (
+          (VALUE_MOVING_TASK_TYPES.has(task.type) || ALWAYS_APPROVAL_TASK_TYPES.has(task.type)) &&
+          !this.approvedTasks.has(task)
+        ) {
           const held = this.holdForApproval(task, correlationId);
           if (held) return held;
         }

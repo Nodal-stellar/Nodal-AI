@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nodal-stellar.github.io/Nodal-AI/schemas/webhook/mpp-channel-expired.json",
+  "title": "ChannelExpiredEvent",
+  "description": "Delivered when an MPP payment channel expires.",
+  "type": "object",
+  "properties": {
+    "event": {
+      "const": "mpp.channel_expired"
+    },
+    "channelId": {
+      "type": "string"
+    },
+    "participant": {
+      "type": "string"
+    },
+    "asset": {
+      "type": "string"
+    },
+    "totalAmount": {
+      "type": "string"
+    },
+    "openedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "timeoutAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "required": [
+    "event",
+    "channelId",
+    "participant",
+    "asset",
+    "totalAmount",
+    "openedAt",
+    "timeoutAt",
+    "timestamp"
+  ],
+  "additionalProperties": true
+}
