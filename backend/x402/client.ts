@@ -78,6 +78,7 @@ export async function httpFetch(url: string, options: HttpFetchOptions = {}): Pr
 }
 
 import { x402Client, x402HTTPClient } from '@x402/core/client';
+import { X402HoldError, holdOverrides, runGuards, type X402Guard, type X402PaymentContext } from './guards';
 import type { PaymentRequired, PaymentRequirements, SettleResponse } from '@x402/core/types';
 import { ExactStellarScheme } from '@x402/stellar/exact/client';
 import type { ClientStellarSigner, RpcConfig } from '@x402/stellar';
@@ -432,6 +433,17 @@ function selectRequirements(
 /**
  * Result returned by `X402FetchClient.fetch()`.
  */
+/** Options for {@link X402FetchClient}. */
+export interface X402FetchClientOptions {
+  /** Guards consulted before every payment, in order. */
+  guards?: readonly X402Guard[];
+  /**
+   * Called when a guard holds a payment, before the error is thrown. Return an
+   * approval id to attach to the error (the agent records a pending approval).
+   */
+  onHold?: (error: X402HoldError) => string | undefined | Promise<string | undefined>;
+}
+
 export interface X402FetchResult {
   /** The final HTTP response (200 on success, original non-402 status otherwise). */
   response: Response;
@@ -464,8 +476,12 @@ export class X402FetchClient {
   private readonly agentAddress: string;
   private readonly agentNetwork: string;
   private readonly allowed: Set<string>;
+  private readonly guards: readonly X402Guard[];
+  private readonly onHold: X402FetchClientOptions['onHold'];
 
-  constructor(signer: Signer) {
+  constructor(signer: Signer, options: X402FetchClientOptions = {}) {
+    this.guards = options.guards ?? [];
+    this.onHold = options.onHold;
     this.agentAddress = signer.publicKey();
     this.agentNetwork = toCaip2(config.STELLAR_NETWORK);
     this.allowed = allowedAssetContracts();
@@ -549,6 +565,27 @@ export class X402FetchClient {
     assertAmountWithinLimits(amountStroops);
     assertPayToAllowed(chosen.payTo, this.agentAddress);
 
+    // ── 4b. Guards (service catalog, price-spike, ...): hold before signing ───
+    const guardContext: X402PaymentContext = {
+      url: urlStr,
+      origin: new URL(urlStr).origin,
+      path: new URL(urlStr).pathname,
+      amountStroops,
+      payTo: chosen.payTo,
+      asset: chosen.asset,
+    };
+    // An operator-approved payment skips the guards exactly once.
+    if (this.guards.length > 0 && !holdOverrides.consume(urlStr)) {
+      try {
+        await runGuards(this.guards, guardContext);
+      } catch (err) {
+        if (err instanceof X402HoldError && this.onHold) {
+          err.approvalId = await this.onHold(err);
+        }
+        throw err;
+      }
+    }
+
     // ── 5. Reserve spend ─────────────────────────────────────────────────────
     const reservationId = spendingTracker.reserve(
       chosen.amount,
@@ -601,6 +638,7 @@ export class X402FetchClient {
     x402PaymentsTotal.inc({ result: settled ? 'settled' : 'failed' });
     if (settled) {
       spendingTracker.commit(reservationId);
+      for (const guard of this.guards) guard.onSettled?.(guardContext);
       log.info(
         { url: urlStr, amount: chosen.amount, asset: chosen.asset, network: chosen.network },
         'x402 v2 payment settled'

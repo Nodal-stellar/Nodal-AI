@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import axios from 'axios';
 import './App.css';
+import { ServiceCatalog } from './ServiceCatalog';
 
 interface SpendingStatus {
   total: number;
@@ -371,6 +372,8 @@ function App() {
             </div>
           )}
         </div>
+
+        <ServiceCatalog apiUrl={apiUrl} apiToken={apiToken} />
 
         {/* Task History */}
         <div className="card card-full">
