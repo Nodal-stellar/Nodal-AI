@@ -107,6 +107,7 @@ import { X402FetchClient, type X402FetchResult } from './x402/client';
 import { X402HoldError, holdOverrides, type X402Guard } from './x402/guards';
 import { X402FetchTool } from './tools/X402FetchTool';
 import { PriceSpikeGuard } from './x402/priceSpikeGuard';
+import { extractPayments, payeeTrust } from './payee_trust';
 import type { AgentTool, ToolContext } from './tools/AgentTool';
 import { createBuiltinTools } from './tools/builtin';
 import { queueDepth, recordTask } from './metrics';
@@ -875,6 +876,8 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
   private _x402FetchClient: X402FetchClient | null = null;
   /** Guards consulted before every x402 payment (service catalog, price-spike, ...). */
   protected readonly x402Guards: X402Guard[] = [];
+  /** Why a task is being held (payee trust, ...); shown with its approval. */
+  private readonly holdReasons = new WeakMap<AgentTask, string[]>();
   private accountInfoTool: AccountInfoTool;
   private trustlineTool: TrustlineTool;
   private multiSigTool: MultiSigPaymentTool;
@@ -1306,7 +1309,7 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
   private holdForApproval(task: AgentTask, correlationId: string): AgentResult | null {
     let amount = taskAmount(task);
     let exceeded: ExceededApprovalThreshold | null = null;
-    if (task.requireApproval) {
+    if (task.requireApproval || this.holdReasons.has(task)) {
       amount = amount ?? '0';
     } else {
       if (config.APPROVAL_THRESHOLD === undefined) return null;
@@ -1332,6 +1335,8 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
     try {
       savePendingApproval(approval);
       saveAgentState(`approval_reservations:${approval.id}`, JSON.stringify(reservationIds));
+      const reasons = this.holdReasons.get(task);
+      if (reasons) saveAgentState(`approval_reasons:${approval.id}`, JSON.stringify(reasons));
     } catch (err) {
       for (const reservationId of reservationIds) spendingTracker.release(reservationId);
       throw err;
@@ -1351,7 +1356,9 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
         approvalId: approval.id,
         expiresAt: new Date(approval.expiresAt).toISOString(),
       },
-      error: task.requireApproval
+      error: this.holdReasons.has(task)
+        ? `${task.type} held for approval: ${this.holdReasons.get(task)!.join(' | ')}`
+        : task.requireApproval
         ? `${task.type} requires human approval — awaiting approval`
         : `Amount ${exceeded!.amount} (${exceeded!.assetKey}) exceeds its approval threshold of ${exceeded!.threshold} — awaiting approval`,
       errorType: ErrorType.PendingApproval,
@@ -1398,12 +1405,16 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
   }
 
   /** Approvals still waiting for a decision, each with its approve votes so far (#954). */
-  listApprovals(): Array<PendingApproval & { votes: string[] }> {
+  listApprovals(): Array<PendingApproval & { votes: string[]; reasons?: string[] }> {
     this.expireApprovals();
-    return listPendingApprovals().map((approval) => ({
-      ...approval,
-      votes: getApprovalVotes(approval.id),
-    }));
+    return listPendingApprovals().map((approval) => {
+      const stored = loadAgentState(`approval_reasons:${approval.id}`);
+      return {
+        ...approval,
+        votes: getApprovalVotes(approval.id),
+        ...(stored ? { reasons: JSON.parse(stored) as string[] } : {}),
+      };
+    });
   }
 
   /**
@@ -1773,6 +1784,9 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
         }
 
         if (VALUE_MOVING_TASK_TYPES.has(task.type) && !this.approvedTasks.has(task)) {
+          // Payee trust (#1156): a first payment to a new or flagged payee is held, with the reasons.
+          const reasons = await payeeTrust.assess(extractPayments(task.type, task.payload));
+          if (reasons.length > 0) this.holdReasons.set(task, reasons);
           const held = this.holdForApproval(task, correlationId);
           if (held) return held;
         }
@@ -1946,6 +1960,7 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
 
         for (const id of reservationIds) spendingTracker.commit(id);
         reservationIds = [];
+        payeeTrust.recordPayment(extractPayments(task.type, task.payload).map((p) => p.destination));
 
         // ── Persist successful result with duration ───────────────────────────────
         const durationMs = Date.now() - startMs;
