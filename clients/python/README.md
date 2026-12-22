@@ -67,6 +67,50 @@ tools = make_nodal_ai_tools(
 # agent = initialize_agent(tools, llm, agent="zero-shot-react-description")
 ```
 
+## LangChain and CrewAI toolkits
+
+Ready-made toolkits for agent frameworks live in
+`nodal_ai_client.integrations`. Both expose the same four tools, each with a
+docstring the LLM reads:
+
+| Tool | What it does |
+|------|--------------|
+| `nodal_ai_balance` | Agent's own balances, or any account's balance for an asset |
+| `nodal_ai_pay` | Stellar payment from the agent account (spending limit enforced) |
+| `nodal_ai_x402_fetch` | Pays an x402 402 challenge and returns the payment proof |
+| `nodal_ai_approvals_status` | Tasks awaiting a human approve/deny decision |
+
+Approvals go through the agent API (`base_url`); balance, pay and x402 are
+agent tools served by the agent's MCP HTTP server (`mcp_url`, default
+`http://localhost:3001/mcp`, authenticated with `mcp_token` / `MCP_API_TOKEN`).
+
+```python
+# pip install "nodal-ai-client[langchain]"
+from nodal_ai_client.integrations.langchain import make_nodal_ai_toolkit
+
+tools = make_nodal_ai_toolkit(
+    base_url="http://localhost:3000",
+    api_token="my-secret-token",
+    mcp_token="my-mcp-token",
+)
+```
+
+```python
+# pip install "nodal-ai-client[crewai]"
+from crewai import Agent
+from nodal_ai_client.integrations.crewai import make_nodal_ai_toolkit
+
+tools = make_nodal_ai_toolkit(
+    base_url="http://localhost:3000",
+    api_token="my-secret-token",
+    mcp_token="my-mcp-token",
+)
+agent = Agent(role="Treasurer", goal="...", backstory="...", tools=tools)
+```
+
+Runnable examples against a local agent: `examples/langchain_toolkit.py` and
+`examples/crewai_toolkit.py`.
+
 ## API coverage
 
 | Endpoint | Method | Client method |

@@ -15,7 +15,7 @@ authors = [
 repository = "https://github.com/Nodal-stellar/Nodal-AI"
 homepage = "https://github.com/Nodal-stellar/Nodal-AI"
 documentation = "https://github.com/Nodal-stellar/Nodal-AI/blob/main/clients/python/README.md"
-keywords = ["stellar", "payfi", "x402", "agent", "client", "langchain"]
+keywords = ["stellar", "payfi", "x402", "agent", "client", "langchain", "crewai"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -31,6 +31,7 @@ classifiers = [
 
 [project.optional-dependencies]
 langchain = ["langchain>=0.1.0"]
+crewai = ["crewai>=0.80"]
 dev = ["pytest>=7.0", "responses>=0.23", "black", "ruff", "mypy"]
 
 [tool.setuptools.packages.find]
