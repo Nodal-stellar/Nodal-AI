@@ -1,0 +1,95 @@
+name: Welcome
+
+# Greets first-time contributors once, with a setup checklist, and labels
+# their first pull request `first-contribution`.
+#
+# Security: this uses `pull_request_target` so it can comment on PRs from
+# forks, which means it runs with write permissions. It therefore never
+# checks out or runs code from the pull request: it only reads event metadata
+# and calls the GitHub API. Keep it that way.
+
+on:
+  issues:
+    types: [opened]
+  pull_request_target:
+    types: [opened]
+
+# Least privilege: comment and label, nothing else.
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  welcome:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const isPR = context.eventName === "pull_request_target";
+            const item = isPR ? context.payload.pull_request : context.payload.issue;
+            const author = item.user.login;
+            if (item.user.type === "Bot") return;
+
+            // A new contributor has no earlier issue or PR here. Searching is
+            // more reliable than author_association for people whose first
+            // item was an issue, and it also makes the bot post only once.
+            const q = `repo:${context.repo.owner}/${context.repo.repo} author:${author}`;
+            const { data } = await github.rest.search.issuesAndPullRequests({ q, per_page: 5 });
+            const others = data.items.filter((i) => i.number !== item.number);
+            if (others.length > 0) return;
+
+            const what = isPR ? "pull request" : "issue";
+            const body = [
+              `Welcome, @${author}, and thanks for your first ${what} to Nodal AI! :tada:`,
+              "",
+              "A maintainer will respond within about 3 working days. In the meantime, this checklist avoids the most common CI failures:",
+              "",
+              "**Set up**",
+              "- [ ] Fork and clone, or [open in Codespaces](https://codespaces.new/Nodal-stellar/Nodal-AI) (Node, Rust and the Stellar CLI are installed for you)",
+              "- [ ] `npm install --legacy-peer-deps` (Node 22)",
+              "",
+              "**Before you push**",
+              "- [ ] `npm run build` and `npm run lint` pass",
+              "- [ ] `npm run test:ts` passes (`npm run test:all` also runs the Rust tests)",
+              "- [ ] `npm run format:check` passes, and `npm run docs:build` for docs changes",
+              "- [ ] The PR template is filled in and says `Closes #<issue number>`",
+              "",
+              "**Good to know**",
+              "- Drips points: issues with a `complexity: 100 / 150 / 200` label earn that many points when a PR closing them is merged. See the [points table](https://github.com/Nodal-stellar/Nodal-AI/blob/main/CONTRIBUTING.md#drips-points-table).",
+              "- Never put keys, seeds or `.env` values in an issue, a PR or the chat.",
+              "- Questions? Ask in [Discussions](https://github.com/Nodal-stellar/Nodal-AI/discussions) or the [community chat](https://nodal-stellar.github.io/Nodal-AI/community/). Full guide: [CONTRIBUTING.md](https://github.com/Nodal-stellar/Nodal-AI/blob/main/CONTRIBUTING.md).",
+            ].join("\n");
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: item.number,
+              body,
+            });
+
+            if (isPR) {
+              // Create the label once if it does not exist yet.
+              try {
+                await github.rest.issues.getLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  name: "first-contribution",
+                });
+              } catch (err) {
+                if (err.status !== 404) throw err;
+                await github.rest.issues.createLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  name: "first-contribution",
+                  color: "7057ff",
+                  description: "First pull request from this contributor",
+                });
+              }
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: item.number,
+                labels: ["first-contribution"],
+              });
+            }
