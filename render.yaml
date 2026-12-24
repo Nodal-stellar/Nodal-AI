@@ -1,0 +1,39 @@
+# Render Blueprint — one-click testnet agent.
+# Deploy: https://render.com/deploy?repo=https://github.com/Nodal-stellar/Nodal-AI
+# Render reads this file from the repository root; see deploy/README.md.
+services:
+  - type: web
+    name: nodal-agent
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: starter
+    healthCheckPath: /readyz
+    autoDeploy: false
+    disk:
+      name: nodal-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      # ── Required: a testnet secret key (S…). Create + fund one with
+      #    `npm run demo` or https://lab.stellar.org/account/create
+      - key: AGENT_SECRET_KEY
+        sync: false
+      # ── Testnet defaults ────────────────────────────────────────────────
+      - key: STELLAR_NETWORK
+        value: testnet
+      - key: HORIZON_URL
+        value: https://horizon-testnet.stellar.org
+      - key: SOROBAN_RPC_URL
+        value: https://soroban-testnet.stellar.org
+      - key: PORT
+        value: "3000"
+      - key: HEALTH_PORT
+        value: "3000"
+      - key: DB_PATH
+        value: /data/agent.db
+      - key: LOG_LEVEL
+        value: info
+      # Guards /status, /approvals and /admin/*; generated once per deploy.
+      - key: ADMIN_API_TOKEN
+        generateValue: true

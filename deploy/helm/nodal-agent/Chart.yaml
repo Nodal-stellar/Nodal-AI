@@ -1,0 +1,10 @@
+apiVersion: v2
+name: nodal-agent
+description: Nodal AI Stellar PayFi agent (testnet defaults)
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+home: https://github.com/Nodal-stellar/Nodal-AI
+sources:
+  - https://github.com/Nodal-stellar/Nodal-AI
+keywords: [stellar, x402, ai-agent, payfi]

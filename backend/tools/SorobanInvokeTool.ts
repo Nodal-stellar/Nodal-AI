@@ -338,8 +338,10 @@ export class SorobanInvokeTool {
     // verifies the same object that will be submitted. If the transaction is ever
     // rebuilt (e.g., after a fee bump), this alias must be updated accordingly.
     const signedTx = preparedTx;
-    const { sequence } = await sorobanServer.getLatestLedger();
-    await signSorobanAuthEntries(signedTx, this.signer, sequence + 100);
+    if (this.signer.policyAccount) {
+      const { sequence } = await sorobanServer.getLatestLedger();
+      await signSorobanAuthEntries(signedTx, this.signer, sequence + 100);
+    }
     this.signer.signTransaction(signedTx);
 
     // Guard: ensure at least one signature was attached. A no-op sign() call

@@ -1,4 +1,4 @@
--- 007_plans.sql (SQLite)
+-- 009_plans.sql (SQLite)
 --
 -- Persisted AI plans (issue #908).
 -- Plans survive process restart until they expire, and confirm/cancel run

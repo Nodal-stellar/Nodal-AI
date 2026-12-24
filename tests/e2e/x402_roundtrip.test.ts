@@ -56,6 +56,7 @@ import { X402PaymentTool, X402Challenge } from "../../backend/tools/X402PaymentT
 import { config } from "../../backend/config";
 import { SpendingTracker } from "../../backend/spending_tracker";
 import { InMemoryNonceStore } from "../../backend/nonce_store";
+import { KeypairSigner } from "../../backend/signer";
 
 // ─── Network constants ────────────────────────────────────────────────────────
 
@@ -188,7 +189,7 @@ describe("x402 v2 round-trip — testnet (issue #1004)", { timeout: SUITE_TIMEOU
     process.env.AGENT_SPENDING_LIMIT  = "100";
     process.env.DB_PATH               = ":memory:";
 
-    tool = new X402PaymentTool(payerKp.secret(), nonceStore);
+    tool = new X402PaymentTool(new KeypairSigner(payerKp), nonceStore);
   }, SUITE_TIMEOUT);
 
   // ── 1. Full round-trip: pay and verify settlement ─────────────────────────

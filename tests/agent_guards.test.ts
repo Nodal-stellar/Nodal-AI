@@ -26,7 +26,8 @@ import {
   appendAuditEntry,
   decideApproval,
   expirePendingApprovals,
-  getIdempotencyResult,
+  claimIdempotencyKey,
+  releaseIdempotencyKey,
   getPendingApproval,
   listPendingApprovals,
   pruneIdempotencyKeys,
@@ -66,12 +67,16 @@ vi.mock('../backend/persistence', () => ({
   pruneSpendingRecords: vi.fn(),
   loadRecentSpend: vi.fn(() => 0),
   appendAuditEntry: vi.fn(),
+  saveAgentState: vi.fn(),
+  loadAgentState: vi.fn(),
+  recordAuditDecision: vi.fn(),
   savePendingApproval: vi.fn(),
   getPendingApproval: vi.fn(),
   listPendingApprovals: vi.fn(() => []),
   decideApproval: vi.fn(() => true),
   expirePendingApprovals: vi.fn(() => []),
-  getIdempotencyResult: vi.fn(),
+  claimIdempotencyKey: vi.fn(() => ({ status: 'claimed' })),
+  releaseIdempotencyKey: vi.fn(),
   saveIdempotencyResult: vi.fn(),
   pruneIdempotencyKeys: vi.fn(),
 }));
@@ -85,6 +90,7 @@ vi.mock('../backend/config', () => {
   return {
     config: {
       STELLAR_NETWORK: 'testnet',
+      APPROVAL_THRESHOLDS_MAP: new Map<string, string>(),
       HORIZON_URL: 'https://horizon-testnet.stellar.org',
       SOROBAN_RPC_URL: 'https://soroban-testnet.stellar.org',
       AGENT_PUBLIC_KEY: Keypair.fromSecret(secret).publicKey(),
@@ -158,7 +164,7 @@ describe('PayFiAgent guards', () => {
   beforeEach(() => {
     spendingTracker.clear();
     vi.mocked(getPendingApproval).mockReset();
-    vi.mocked(getIdempotencyResult).mockReset();
+    vi.mocked(claimIdempotencyKey).mockReset().mockReturnValue({ status: 'claimed' });
     vi.mocked(decideApproval).mockReset().mockReturnValue(true);
     vi.mocked(expirePendingApprovals).mockReset().mockReturnValue([]);
     vi.mocked(listPendingApprovals).mockReset().mockReturnValue([]);
@@ -449,12 +455,14 @@ describe('PayFiAgent guards', () => {
         [
           'batch_payment',
           'change_trust',
+          'claimable_balance',
           'cross_border_payment',
           'data_entry',
           'dex_offer',
           'fee_bump',
           'liquidity_pool',
           'multisig_payment',
+          'nano_payment',
           'path_payment',
           'sequence_number',
           'set_options',
@@ -807,19 +815,16 @@ describe('PayFiAgent guards', () => {
       });
     });
 
-    it('stores null for missing and empty fields', async () => {
+    it('omits missing and empty fields', async () => {
       const entry = await audited(
         'stellar_payment',
         { txHash: 'tx3', envelopeXdr: '' },
         { destination: '', amount: 5 }
       );
 
-      expect(entry).toMatchObject({
-        envelopeHash: null,
-        destination: null,
-        asset: null,
-        amount: null,
-      });
+      for (const field of ['envelopeHash', 'destination', 'asset', 'amount']) {
+        expect(entry).not.toHaveProperty(field);
+      }
     });
 
     it.each([
@@ -859,7 +864,7 @@ describe('PayFiAgent guards', () => {
 
     it('refuses a reused key with a different payload, without running the tool', async () => {
       const payment = stubTool('stellar_payment');
-      vi.mocked(getIdempotencyResult).mockReturnValue({ conflict: true } as never);
+      vi.mocked(claimIdempotencyKey).mockReturnValue({ status: 'conflict' });
 
       const result = await agent.run({ ...keyed, correlationId: 'c' } as AgentTask);
 
@@ -875,12 +880,15 @@ describe('PayFiAgent guards', () => {
 
     it('replays a cached result under the new correlation id, without paying again', async () => {
       const payment = stubTool('stellar_payment');
-      vi.mocked(getIdempotencyResult).mockReturnValue({
-        success: true,
-        taskType: 'stellar_payment',
-        data: { txHash: 'old' },
-        correlationId: 'old-corr',
-      } as never);
+      vi.mocked(claimIdempotencyKey).mockReturnValue({
+        status: 'cached',
+        result: {
+          success: true,
+          taskType: 'stellar_payment',
+          data: { txHash: 'old' },
+          correlationId: 'old-corr',
+        },
+      });
 
       const result = await agent.run({ ...keyed, correlationId: 'new-corr' } as AgentTask);
 
@@ -898,7 +906,7 @@ describe('PayFiAgent guards', () => {
       );
 
       vi.mocked(saveIdempotencyResult).mockClear();
-      stubTool('stellar_payment').mockRejectedValue(new Error('x'));
+      stubTool('stellar_payment').mockRejectedValue(new ValidationError('x'));
       const failed = await agent.run(keyed as AgentTask);
       expect(saveIdempotencyResult).toHaveBeenCalledWith(
         'k1',
@@ -910,12 +918,21 @@ describe('PayFiAgent guards', () => {
       vi.mocked(saveIdempotencyResult).mockClear();
       await agent.run({ type: 'stellar_payment', payload: { amount: '1' } } as AgentTask);
       expect(saveIdempotencyResult).not.toHaveBeenCalled();
-      expect(getIdempotencyResult).toHaveBeenCalledTimes(2);
+      expect(claimIdempotencyKey).toHaveBeenCalledTimes(2);
     });
 
-    it('stores the outcome when middleware throws', async () => {
+    it('releases the key on a transient failure so a retry runs again (#950)', async () => {
+      stubTool('stellar_payment').mockRejectedValue(new Error('socket hang up'));
+
+      await agent.run(keyed as AgentTask);
+
+      expect(saveIdempotencyResult).not.toHaveBeenCalled();
+      expect(releaseIdempotencyKey).toHaveBeenCalledWith('k1');
+    });
+
+    it('stores a definitive outcome when middleware throws', async () => {
       agent.use(async () => {
-        throw new Error('blocked');
+        throw new ValidationError('blocked');
       });
 
       const result = await agent.run(keyed as AgentTask);

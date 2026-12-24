@@ -26,6 +26,7 @@ import { ValidationError } from '../backend/errors';
 import * as rpcClient from '../backend/rpc_client';
 import { spendingTracker } from '../backend/spending_tracker';
 import { _resetKillSwitch, pauseAgent, resumeAgent } from '../backend/kill_switch';
+import { expectLoggedError } from './helpers/expectLoggedError';
 
 vi.mock('../backend/rpc_client', () => ({
   loadAccount: vi.fn(),
@@ -296,6 +297,7 @@ describe('MppChargeClient', () => {
   });
 
   it('refuses to pay while the kill switch is engaged', async () => {
+    expectLoggedError(/Failed to persist paused state/);
     server = await startServer(chargeRequest);
     pauseAgent('test');
     try {

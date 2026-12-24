@@ -1,0 +1,48 @@
+name: Built with Nodal
+description: Submit a project for the "Built with Nodal" showcase gallery
+title: "[SHOWCASE] "
+labels: ["community"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Show what you built with Nodal AI. Accepted submissions are added to the [showcase gallery](https://nodal-stellar.github.io/Nodal-AI/showcase) by a maintainer, from the details below.
+        Only share public information.
+  - type: input
+    id: name
+    attributes:
+      label: Project name
+    validations:
+      required: true
+  - type: input
+    id: link
+    attributes:
+      label: Link
+      description: Repository, demo or website.
+      placeholder: "https://"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What it does and how it uses Nodal AI, in two or three sentences.
+    validations:
+      required: true
+  - type: input
+    id: tags
+    attributes:
+      label: Tags
+      description: Comma-separated, for example `x402, mcp, dashboard`.
+  - type: textarea
+    id: screenshot
+    attributes:
+      label: Screenshot
+      description: Drag an image here, or leave empty.
+  - type: checkboxes
+    id: consent
+    attributes:
+      label: Permission
+      options:
+        - label: I am the author or have the author's permission, and I am happy for this to be listed publicly.
+          required: true

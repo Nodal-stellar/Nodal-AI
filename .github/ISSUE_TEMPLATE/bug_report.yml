@@ -1,0 +1,90 @@
+name: Bug report
+description: Report a bug to help us improve Nodal AI
+title: "[BUG] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for filing a bug report. The more precise the details, the faster we can reproduce it.
+        **Redact secrets** (keys, tokens, `.env` values) from everything you paste.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: A clear and concise description of what the bug is.
+    validations:
+      required: true
+  - type: dropdown
+    id: network
+    attributes:
+      label: Stellar network
+      options:
+        - testnet
+        - mainnet
+        - local
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Node.js, npm and TypeScript versions.
+      placeholder: "Node 22.x, npm 10.x, TypeScript 5.x"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS and install method
+      placeholder: "Ubuntu 22.04, from source / Docker (Compose x.y)"
+  - type: input
+    id: commit
+    attributes:
+      label: Branch or commit
+      placeholder: "main, or a commit SHA"
+  - type: checkboxes
+    id: module
+    attributes:
+      label: Affected module
+      options:
+        - label: backend/agent.ts
+        - label: backend/config.ts
+        - label: backend/server.ts
+        - label: backend/tools/ (StellarPaymentTool, SorobanInvokeTool, X402PaymentTool or another tool)
+        - label: backend/x402/
+        - label: contracts/escrow/
+        - label: apps/dashboard/
+        - label: clients/python/
+        - label: tests/
+        - label: Other (describe below)
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: A minimal, complete example.
+      placeholder: |
+        1. Configure `.env` with ...
+        2. Run `npx ts-node scripts/examples/...`
+        3. Observe the error at ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Paste the full error message or the unexpected output.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Use `LOG_LEVEL=debug` for verbose output. Redact secrets.
+      render: shell

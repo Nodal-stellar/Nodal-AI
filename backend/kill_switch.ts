@@ -28,8 +28,10 @@ import { createLogger } from './utils/logger';
 const log = createLogger('kill-switch');
 
 const PAUSED_STATE_KEY = 'paused';
+const AGENT_PAUSED_KEY_PREFIX = 'paused:agent:';
 
 let _paused: boolean | null = null;
+const _agentPaused = new Map<string, boolean>();
 let _syncTimer: ReturnType<typeof setInterval> | undefined;
 
 function loadInitialState(): boolean {
@@ -79,6 +81,78 @@ function setPaused(paused: boolean, reason?: string): void {
 export function isPaused(): boolean {
   if (_paused === null) _paused = loadInitialState();
   return _paused;
+}
+
+/**
+ * True when a specific sub-agent is paused (either globally or individually, #1154).
+ */
+export function isAgentPaused(agentId: string): boolean {
+  if (isPaused()) return true;
+  if (!_agentPaused.has(agentId)) {
+    try {
+      _agentPaused.set(agentId, loadAgentState(`${AGENT_PAUSED_KEY_PREFIX}${agentId}`) === 'true');
+    } catch {
+      _agentPaused.set(agentId, false);
+    }
+  }
+  return _agentPaused.get(agentId) === true;
+}
+
+/** True only when `agentId` itself is individually paused (ignoring global pause). */
+export function isSubAgentIndividuallyPaused(agentId: string): boolean {
+  if (!_agentPaused.has(agentId)) {
+    try {
+      _agentPaused.set(agentId, loadAgentState(`${AGENT_PAUSED_KEY_PREFIX}${agentId}`) === 'true');
+    } catch {
+      _agentPaused.set(agentId, false);
+    }
+  }
+  return _agentPaused.get(agentId) === true;
+}
+
+function setSubAgentPaused(agentId: string, paused: boolean, reason?: string): void {
+  _agentPaused.set(agentId, paused);
+  getStorage()
+    .saveAgentState(`${AGENT_PAUSED_KEY_PREFIX}${agentId}`, String(paused))
+    .catch((err) => {
+      log.error(
+        { agentId, paused, error: err instanceof Error ? err.message : String(err) },
+        'Failed to persist per-agent paused state'
+      );
+    });
+  log.warn({ agentId, paused, reason }, paused ? 'Sub-agent paused' : 'Sub-agent resumed');
+  void dispatchWebhook({
+    event: paused ? 'agent.paused' : 'agent.resumed',
+    paused,
+    agentId,
+    ...(reason ? { reason } : {}),
+    timestamp: new Date().toISOString(),
+  });
+}
+
+/** Pause a single agent without pausing other agents (#1154). */
+export function pauseSubAgent(agentId: string, reason?: string, actor = 'admin'): void {
+  if (isSubAgentIndividuallyPaused(agentId)) return;
+  setSubAgentPaused(agentId, true, reason);
+  recordAuditDecision('agent_paused', actor, {
+    taskType: 'kill_switch',
+    detail: JSON.stringify({ agentId, ...(reason ? { reason } : {}) }),
+  });
+}
+
+/** Resume a single agent (#1154). */
+export function resumeSubAgent(agentId: string, reason?: string, actor = 'admin'): void {
+  if (!isSubAgentIndividuallyPaused(agentId)) return;
+  setSubAgentPaused(agentId, false, reason);
+  recordAuditDecision('agent_resumed', actor, {
+    taskType: 'kill_switch',
+    detail: JSON.stringify({ agentId, ...(reason ? { reason } : {}) }),
+  });
+}
+
+/** Ids of sub-agents currently individually paused in memory (#1154). */
+export function listPausedAgents(): string[] {
+  return [..._agentPaused.entries()].filter(([, p]) => p).map(([id]) => id);
 }
 
 /**
@@ -154,6 +228,7 @@ export function startKillSwitchSync(
 /** Drop the cached state so the next read reloads it — used in tests. */
 export function _resetKillSwitch(): void {
   _paused = null;
+  _agentPaused.clear();
   if (_syncTimer) {
     clearInterval(_syncTimer);
     _syncTimer = undefined;

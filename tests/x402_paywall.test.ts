@@ -36,7 +36,7 @@ vi.mock('../backend/config', () => ({
 /** The payment option nodalPaywall handed to @x402/express. */
 function acceptsFromLastCall(): Record<string, unknown> {
   const routes = paymentMiddlewareFromConfig.mock.calls.at(-1)![0];
-  return routes['GET *'].accepts;
+  return routes['* *'].accepts;
 }
 
 describe('nodalPaywall asset (#928)', () => {

@@ -1,0 +1,29 @@
+# Deploys the testnet playground. Setup: apps/playground/README.md
+name: Playground
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/playground/**'
+      - '.github/workflows/playground.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: playground
+
+jobs:
+  deploy:
+    if: vars.PLAYGROUND_DEPLOY == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      # Sessions and rate limits are in memory, so there must be one machine.
+      - run: flyctl deploy --remote-only --ha=false
+        working-directory: apps/playground
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}

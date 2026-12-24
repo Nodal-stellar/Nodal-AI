@@ -30,6 +30,14 @@ export const PolicyAssetKeySchema = z
 
 const AssetLimitsSchema = z.record(PolicyAssetKeySchema, PolicyAmountSchema);
 
+/** Per-category spending limit (#1149), e.g. 'data APIs': { limit: '20', window_ms: 86400000 }. */
+export const CategoryLimitSchema = z.strictObject({
+  limit: PolicyAmountSchema,
+  /** Rolling window for this category in ms; defaults to limits.window_ms. */
+  window_ms: z.number().int().min(100).optional(),
+});
+export type CategoryLimit = z.infer<typeof CategoryLimitSchema>;
+
 const HHMM = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'must be HH:MM (24h)');
 
 export const WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
@@ -121,6 +129,7 @@ export const PolicySchema = z.strictObject({
       window_ms: z.number().int().min(100).optional(),
       allow_unknown_assets: z.boolean().optional(),
       assets: AssetLimitsSchema.optional(),
+      categories: z.record(z.string().min(1), CategoryLimitSchema).optional(),
     })
     .optional(),
   approvals: z

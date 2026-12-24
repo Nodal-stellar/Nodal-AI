@@ -16,14 +16,19 @@ import type {
   AuditEntry,
   AuditEventType,
   AuditRow,
+  IdempotencyClaim,
   PendingApproval,
   PersistedResult,
   SpendingRecord,
   SpendingReservation,
+  SpendingExportFilter,
+  SpendingExportRow,
   TrackedSpendingRecord,
 } from '../persistence';
+import type { SignedPaymentReceipt } from '../receipts';
 import { AUDIT_GENESIS_HASH, computeAuditHash } from '../persistence';
 import type { Trigger, TriggerSource } from '../triggers';
+import { migrateSqlite } from './migrate';
 import type { ReserveSpendingOptions } from './storage';
 
 let _db: Database.Database | null = null;
@@ -31,7 +36,8 @@ let _db: Database.Database | null = null;
 export function getDb(): Database.Database {
   if (!_db) {
     const dbPath = config.DB_PATH;
-    if (dbPath !== ':memory:') {
+    // No path means a private temporary database (better-sqlite3's default).
+    if (dbPath && dbPath !== ':memory:') {
       const dir = path.dirname(path.resolve(dbPath));
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
@@ -41,6 +47,7 @@ export function getDb(): Database.Database {
     _db.pragma('journal_mode = WAL');
     _db.pragma('foreign_keys = ON');
     _db.pragma('busy_timeout = 5000');
+    migrateSqlite(_db);
   }
   return _db;
 }
@@ -58,6 +65,7 @@ export function probeDb(): void {
 
 export function _setDb(db: Database.Database | null): void {
   _db = db;
+  if (db) migrateSqlite(db);
 }
 
 // ─── Results ──────────────────────────────────────────────────────────────────
@@ -78,6 +86,14 @@ export function saveResult(result: PersistedResult): void {
       result.errorType ?? null,
       result.durationMs ?? null
     );
+}
+
+/**
+ * Drop agent_results rows older than `beforeIso` (#963). ISO-8601 timestamps
+ * compare correctly as plain strings, so no numeric conversion is needed.
+ */
+export function pruneResults(beforeIso: string): number {
+  return getDb().prepare(`DELETE FROM agent_results WHERE timestamp < ?`).run(beforeIso).changes;
 }
 
 export function getResults(limit = 100, offset = 0): PersistedResult[] {
@@ -104,10 +120,10 @@ export function getResults(limit = 100, offset = 0): PersistedResult[] {
     taskType: r.taskType,
     success: r.success === 1,
     data: r.data !== null ? (JSON.parse(r.data) as unknown) : undefined,
-    error: r.error ?? undefined,
-    correlationId: r.correlationId ?? undefined,
-    errorType: r.errorType ?? undefined,
-    durationMs: r.durationMs ?? undefined,
+    ...(r.error !== null ? { error: r.error } : {}),
+    ...(r.correlationId !== null ? { correlationId: r.correlationId } : {}),
+    ...(r.errorType !== null ? { errorType: r.errorType } : {}),
+    ...(r.durationMs !== null ? { durationMs: r.durationMs } : {}),
   }));
 }
 
@@ -151,6 +167,7 @@ export function appendAuditEntry(entry: AuditEntry): AuditRow {
       prevHash,
       hash,
       ...entry,
+      eventType: entry.eventType ?? 'tx_signed',
     };
   });
 
@@ -184,16 +201,16 @@ export function getAuditLog(db: Database.Database = getDb()): AuditRow[] {
   return rows.map((r) => ({
     id: r.id,
     ts: r.ts,
-    correlationId: r.correlationId ?? undefined,
+    ...(r.correlationId !== null ? { correlationId: r.correlationId } : {}),
     taskType: r.taskType,
-    txHash: r.txHash || undefined,
-    envelopeHash: r.envelopeHash ?? undefined,
-    destination: r.destination ?? undefined,
-    asset: r.asset ?? undefined,
-    amount: r.amount ?? undefined,
+    ...(r.txHash ? { txHash: r.txHash } : {}),
+    ...(r.envelopeHash !== null ? { envelopeHash: r.envelopeHash } : {}),
+    ...(r.destination !== null ? { destination: r.destination } : {}),
+    ...(r.asset !== null ? { asset: r.asset } : {}),
+    ...(r.amount !== null ? { amount: r.amount } : {}),
     eventType: r.eventType,
-    actor: r.actor ?? undefined,
-    detail: r.detail ?? undefined,
+    ...(r.actor !== null ? { actor: r.actor } : {}),
+    ...(r.detail !== null ? { detail: r.detail } : {}),
     prevHash: r.prevHash,
     hash: r.hash,
   }));
@@ -212,6 +229,16 @@ export function loadAgentState(key: string): string | undefined {
     | { value: string }
     | undefined;
   return row?.value;
+}
+
+/**
+ * Every agent-state entry whose key starts with `prefix`. Used by the MPP
+ * session sweeper to find channels without knowing their ids up front.
+ */
+export function listAgentStateByPrefix(prefix: string): Array<{ key: string; value: string }> {
+  return getDb()
+    .prepare(`SELECT key, value FROM agent_state WHERE substr(key, 1, ?) = ?`)
+    .all(prefix.length, prefix) as Array<{ key: string; value: string }>;
 }
 
 // ─── Spending ─────────────────────────────────────────────────────────────────
@@ -249,22 +276,24 @@ export function saveTrackedSpendingRecord(
 ): void {
   getDb()
     .prepare(
-      `INSERT INTO spending_records (amount, timestamp, reservation_id, asset_key, stroops)
-       VALUES (?, ?, ?, ?, ?)`
+      `INSERT INTO spending_records (amount, timestamp, reservation_id, asset_key, stroops, category, agent_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       Number(record.stroops) / 10_000_000,
       record.timestamp,
       record.id,
       record.assetKey,
-      record.stroops.toString()
+      record.stroops.toString(),
+      record.category ?? null,
+      record.agentId ?? null
     );
 }
 
 export function getSpendingRecordsSince(sinceMs: number): TrackedSpendingRecord[] {
   const rows = getDb()
     .prepare(
-      `SELECT id, amount, timestamp, reservation_id, asset_key, stroops
+      `SELECT id, amount, timestamp, reservation_id, asset_key, stroops, category, agent_id
        FROM spending_records
        WHERE timestamp >= ?
        ORDER BY timestamp ASC`
@@ -276,6 +305,8 @@ export function getSpendingRecordsSince(sinceMs: number): TrackedSpendingRecord[
     reservation_id: string | null;
     asset_key: string | null;
     stroops: string | null;
+    category: string | null;
+    agent_id: string | null;
   }>;
 
   return rows.map((r) => ({
@@ -283,6 +314,8 @@ export function getSpendingRecordsSince(sinceMs: number): TrackedSpendingRecord[
     assetKey: r.asset_key,
     stroops: r.stroops !== null ? BigInt(r.stroops) : BigInt(Math.round(r.amount * 10_000_000)),
     timestamp: r.timestamp,
+    ...(r.category !== null ? { category: r.category } : {}),
+    ...(r.agent_id !== null ? { agentId: r.agent_id } : {}),
   }));
 }
 
@@ -372,7 +405,7 @@ function toPendingApproval(row: ApprovalRow): PendingApproval {
 }
 
 export function savePendingApproval(
-  approval: Omit<PendingApproval, 'status' | 'decidedAt'>
+  approval: Omit<PendingApproval, 'status' | 'decidedAt' | 'decidedBy'>
 ): void {
   getDb()
     .prepare(
@@ -404,25 +437,68 @@ export function listPendingApprovals(): PendingApproval[] {
 export function decideApproval(
   id: string,
   decision: 'approved' | 'denied',
-  now: number = Date.now()
+  now: number = Date.now(),
+  decidedBy: string | null = null
 ): boolean {
   const db = getDb();
   const decide = db.transaction((): boolean => {
     const info = db
       .prepare(
-        `UPDATE pending_approvals SET status = ?, decidedAt = ?
+        `UPDATE pending_approvals SET status = ?, decidedAt = ?, decidedBy = ?
          WHERE id = ? AND status = 'pending_approval' AND expiresAt > ?`
       )
-      .run(decision, now, id, now);
+      .run(decision, now, decidedBy, id, now);
     if (info.changes !== 1) return false;
     db.prepare(`INSERT INTO approval_audit_log (approvalId, decision, ts) VALUES (?, ?, ?)`).run(
       id,
       decision,
       now
     );
+    // The vote tally (if any) only mattered while this approval was pending.
+    db.prepare(`DELETE FROM approval_votes WHERE approvalId = ?`).run(id);
     return true;
   });
   return decide();
+}
+
+/**
+ * Record a distinct approver's "approve" vote for a held task (#954), for
+ * amounts above APPROVAL_MULTI_APPROVER_THRESHOLD. A second vote from the
+ * same approver is a no-op — it does not count twice.
+ *
+ * @returns the number of distinct approvers who have voted so far.
+ */
+export function recordApprovalVote(id: string, approver: string, now: number = Date.now()): number {
+  const db = getDb();
+  const vote = db.transaction((): number => {
+    db.prepare(
+      `INSERT OR IGNORE INTO approval_votes (approvalId, approver, decidedAt) VALUES (?, ?, ?)`
+    ).run(id, approver, now);
+    const { count } = db
+      .prepare(`SELECT COUNT(*) AS count FROM approval_votes WHERE approvalId = ?`)
+      .get(id) as { count: number };
+    return count;
+  });
+  return vote();
+}
+
+/** Names of every approver who has voted "approve" on a held task so far. */
+export function getApprovalVotes(id: string): string[] {
+  const rows = getDb()
+    .prepare(`SELECT approver FROM approval_votes WHERE approvalId = ? ORDER BY decidedAt ASC`)
+    .all(id) as Array<{ approver: string }>;
+  return rows.map((r) => r.approver);
+}
+
+/**
+ * Drop `pending_approvals` rows that reached a terminal state (approved,
+ * denied or expired) before `beforeMs` (#963). Still-pending rows are never
+ * touched, and `approval_audit_log` — the decision trail — is left intact.
+ */
+export function pruneDecidedApprovals(beforeMs: number): number {
+  return getDb()
+    .prepare(`DELETE FROM pending_approvals WHERE status != 'pending_approval' AND decidedAt < ?`)
+    .run(beforeMs).changes;
 }
 
 export function expirePendingApprovals(now: number = Date.now()): string[] {
@@ -439,9 +515,11 @@ export function expirePendingApprovals(now: number = Date.now()): string[] {
     const audit = db.prepare(
       `INSERT INTO approval_audit_log (approvalId, decision, ts) VALUES (?, 'expired', ?)`
     );
+    const clearVotes = db.prepare(`DELETE FROM approval_votes WHERE approvalId = ?`);
     for (const { id } of rows) {
       update.run(now, id);
       audit.run(id, now);
+      clearVotes.run(id);
     }
     return rows.map((r) => r.id);
   });
@@ -520,6 +598,59 @@ export function saveIdempotencyResult(
   );
 }
 
+/**
+ * Atomically claim an idempotency key before executing (#951).
+ *
+ * Inserts an `in_progress` row with `ON CONFLICT DO NOTHING`; only the request
+ * whose insert lands owns the key and may execute. Others see the existing row:
+ * a different payload is a conflict, a live in_progress row means another
+ * request is executing, and a final row is returned as the cached result.
+ * Expired rows (including stale in_progress claims) are removed first.
+ */
+export function claimIdempotencyKey(
+  key: string,
+  taskType: string,
+  payload: unknown,
+  inProgressTtlMs: number = IDEMPOTENCY_IN_PROGRESS_TTL_MS
+): IdempotencyClaim {
+  const db = getDb();
+  const now = Date.now();
+  const payloadHash = computePayloadHash(payload);
+
+  db.prepare(`DELETE FROM idempotency_keys WHERE key = ? AND expiresAt < ?`).run(key, now);
+
+  const inserted = db
+    .prepare(
+      `INSERT INTO idempotency_keys
+         (key, payloadHash, taskType, status, result, createdAt, expiresAt)
+       VALUES (?, ?, ?, 'in_progress', '{}', ?, ?)
+       ON CONFLICT(key) DO NOTHING`
+    )
+    .run(key, payloadHash, taskType, now, now + inProgressTtlMs);
+  if (inserted.changes > 0) return { status: 'claimed' };
+
+  const row = db
+    .prepare(`SELECT payloadHash, status, result FROM idempotency_keys WHERE key = ?`)
+    .get(key) as { payloadHash: string; status: string; result: string } | undefined;
+
+  // Row vanished between insert and select (released concurrently) — retry once.
+  if (!row) return claimIdempotencyKey(key, taskType, payload, inProgressTtlMs);
+  if (row.payloadHash !== payloadHash) return { status: 'conflict' };
+  if (row.status === 'in_progress') return { status: 'in_progress' };
+  return { status: 'cached', result: JSON.parse(row.result) as AgentResult };
+}
+
+/**
+ * Release an in_progress claim without caching a result, so a retry with the
+ * same key re-executes (used for transient failures, #950). Final results are
+ * never deleted by this call.
+ */
+export function releaseIdempotencyKey(key: string): void {
+  getDb()
+    .prepare(`DELETE FROM idempotency_keys WHERE key = ? AND status = 'in_progress'`)
+    .run(key);
+}
+
 export function pruneIdempotencyKeys(now: number = Date.now()): number {
   const info = getDb()
     .prepare(`DELETE FROM idempotency_keys WHERE expiresAt < ?`)
@@ -582,6 +713,11 @@ export function recordTriggerFired(triggerId: string, eventId: string): boolean 
   return info.changes === 1;
 }
 
+/** Drop trigger_events dedupe rows fired before `beforeIso` (#963). */
+export function pruneTriggerEvents(beforeIso: string): number {
+  return getDb().prepare('DELETE FROM trigger_events WHERE fired_at < ?').run(beforeIso).changes;
+}
+
 export function deleteTrigger(id: string): void {
   getDb().prepare('DELETE FROM triggers WHERE id = ?').run(id);
 }
@@ -608,4 +744,135 @@ export function pruneX402RateRecords(cutoffMs: number): void {
 
 export function clearX402RateRecords(): void {
   getDb().prepare(`DELETE FROM x402_rate_records`).run();
+}
+
+// ─── Signed payment receipts (#1147) ─────────────────────────────────────────
+
+export function saveReceipt(signed: SignedPaymentReceipt): void {
+  const { receipt } = signed;
+  getDb()
+    .prepare(
+      `INSERT OR REPLACE INTO payment_receipts
+         (id, tx_hash, issued_at, signer, category, agent_id, approval_id, json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      receipt.id,
+      receipt.txHash,
+      receipt.issuedAt,
+      signed.signer,
+      receipt.category ?? null,
+      receipt.agentId ?? null,
+      receipt.approvalId ?? null,
+      JSON.stringify(signed)
+    );
+}
+
+export function getReceipt(id: string): SignedPaymentReceipt | undefined {
+  const row = getDb()
+    .prepare(`SELECT json FROM payment_receipts WHERE id = ?`)
+    .get(id) as { json: string } | undefined;
+  return row ? (JSON.parse(row.json) as SignedPaymentReceipt) : undefined;
+}
+
+export function getReceiptByTxHash(txHash: string): SignedPaymentReceipt | undefined {
+  const row = getDb()
+    .prepare(`SELECT json FROM payment_receipts WHERE tx_hash = ? ORDER BY issued_at DESC LIMIT 1`)
+    .get(txHash) as { json: string } | undefined;
+  return row ? (JSON.parse(row.json) as SignedPaymentReceipt) : undefined;
+}
+
+export function listReceipts(limit = 50, offset = 0): SignedPaymentReceipt[] {
+  const rows = getDb()
+    .prepare(`SELECT json FROM payment_receipts ORDER BY issued_at DESC LIMIT ? OFFSET ?`)
+    .all(limit, offset) as Array<{ json: string }>;
+  return rows.map((r) => JSON.parse(r.json) as SignedPaymentReceipt);
+}
+
+// ─── Accounting export (#1148) ───────────────────────────────────────────────
+
+function normalizeFromBound(from: string): string {
+  return /^\d{4}-\d{2}-\d{2}$/.test(from) ? `${from}T00:00:00.000Z` : from;
+}
+
+function normalizeToBound(to: string): string {
+  return /^\d{4}-\d{2}-\d{2}$/.test(to) ? `${to}T23:59:59.999Z` : to;
+}
+
+export function getSpendingExportRows(
+  filter: SpendingExportFilter = {},
+  db: Database.Database = getDb()
+): SpendingExportRow[] {
+  const clauses: string[] = [
+    `(a.eventType IS NULL OR a.eventType = 'tx_signed')`,
+    `a.amount IS NOT NULL`,
+    `a.amount != ''`,
+  ];
+  const params: unknown[] = [];
+
+  if (filter.from) {
+    clauses.push(`a.ts >= ?`);
+    params.push(normalizeFromBound(filter.from));
+  }
+  if (filter.to) {
+    clauses.push(`a.ts <= ?`);
+    params.push(normalizeToBound(filter.to));
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT a.ts, a.asset, a.amount, a.destination, a.taskType, a.txHash, a.detail,
+              r.category AS receiptCategory, r.approval_id AS receiptApprovalId, r.agent_id AS receiptAgentId
+       FROM audit_log a
+       LEFT JOIN payment_receipts r ON r.tx_hash = a.txHash AND a.txHash != ''
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY a.ts ASC, a.id ASC`
+    )
+    .all(...params) as Array<{
+    ts: string;
+    asset: string | null;
+    amount: string;
+    destination: string | null;
+    taskType: string;
+    txHash: string | null;
+    detail: string | null;
+    receiptCategory: string | null;
+    receiptApprovalId: string | null;
+    receiptAgentId: string | null;
+  }>;
+
+  const out: SpendingExportRow[] = [];
+  for (const r of rows) {
+    let detail: Record<string, unknown> = {};
+    if (r.detail) {
+      try {
+        const parsed = JSON.parse(r.detail);
+        if (parsed && typeof parsed === 'object') detail = parsed as Record<string, unknown>;
+      } catch {
+        // ignore non-JSON detail
+      }
+    }
+    const category =
+      r.receiptCategory ?? (typeof detail.category === 'string' ? detail.category : '');
+    const agentId =
+      r.receiptAgentId ?? (typeof detail.agentId === 'string' ? detail.agentId : '');
+
+    if (filter.category && category !== filter.category) continue;
+    if (filter.agentId && agentId !== filter.agentId) continue;
+
+    out.push({
+      date: r.ts,
+      asset: r.asset ?? 'XLM',
+      amount: r.amount,
+      fiatValue: typeof detail.fiatValue === 'string' ? detail.fiatValue : '',
+      destination: r.destination ?? '',
+      memo: typeof detail.memo === 'string' ? detail.memo : '',
+      taskType: r.taskType,
+      category,
+      txHash: r.txHash ?? '',
+      approvalId:
+        r.receiptApprovalId ?? (typeof detail.approvalId === 'string' ? detail.approvalId : ''),
+    });
+  }
+  return out;
 }

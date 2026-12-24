@@ -1,11 +1,30 @@
 import { useState, useEffect } from 'react';
+import type React from 'react';
 import axios from 'axios';
 import './App.css';
+
+interface CategoryUsage {
+  category: string;
+  spent: string;
+  limit: string | null;
+  windowMs: number;
+  percentUsed: number | null;
+}
 
 interface SpendingStatus {
   total: number;
   limit: number;
   percentUsed: number;
+  windowMs: number;
+  categories?: CategoryUsage[];
+}
+
+interface TreasuryAgent {
+  agentId: string;
+  name: string;
+  paused: boolean;
+  limits: Record<string, string>;
+  spent: Record<string, string>;
   windowMs: number;
 }
 
@@ -24,6 +43,19 @@ interface TaskResult {
   success: boolean;
   error?: string;
   data?: unknown;
+  /** Block-explorer link for the task's transaction, set by the agent when it has one. */
+  explorerUrl?: string;
+}
+
+/** Only http(s) links are rendered, so a tampered result cannot inject a javascript: URL. */
+function safeExplorerUrl(url: string | undefined): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
 }
 
 // The admin token can pause the agent and approve payments, so it is never
@@ -48,6 +80,7 @@ function App() {
   const [spending, setSpending] = useState<SpendingStatus | null>(null);
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [tasks, setTasks] = useState<TaskResult[]>([]);
+  const [treasuryAgents, setTreasuryAgents] = useState<TreasuryAgent[]>([]);
   const [paused, setPaused] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<'disconnected' | 'connecting' | 'connected'>(
     isAuthenticated ? 'connecting' : 'disconnected'
@@ -87,6 +120,14 @@ function App() {
       // Fetch task history
       const statusRes = await axios.get(`${apiUrl}/status?limit=20`, { headers });
       setTasks(statusRes.data.results || []);
+
+      // Fetch treasury agents (if configured)
+      try {
+        const treasuryRes = await axios.get(`${apiUrl}/treasury/agents`, { headers });
+        setTreasuryAgents(treasuryRes.data.agents || []);
+      } catch {
+        setTreasuryAgents([]);
+      }
 
       // Fetch paused state
       // Paused state is tracked via SSE, so we don't need to fetch it here
@@ -199,6 +240,44 @@ function App() {
       // State will update via SSE
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to toggle pause state');
+    }
+  };
+
+  // Pause/Resume individual treasury agent (#1154)
+  const toggleAgentPause = async (agentId: string, currentlyPaused: boolean) => {
+    try {
+      const headers = apiToken ? { Authorization: `Bearer ${apiToken}` } : {};
+      const action = currentlyPaused ? 'resume' : 'pause';
+      await axios.post(
+        `${apiUrl}/treasury/agents/${encodeURIComponent(agentId)}/${action}`,
+        {},
+        { headers }
+      );
+      setTreasuryAgents((prev) =>
+        prev.map((a) => (a.agentId === agentId ? { ...a, paused: !currentlyPaused } : a))
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to toggle agent pause state');
+    }
+  };
+
+  // Download signed payment receipt (#1147)
+  const downloadReceipt = async (receiptId: string, format: 'json' | 'pdf') => {
+    try {
+      const headers = apiToken ? { Authorization: `Bearer ${apiToken}` } : {};
+      const ext = format === 'pdf' ? '.pdf' : '.json';
+      const res = await axios.get(`${apiUrl}/receipts/${encodeURIComponent(receiptId)}${ext}`, {
+        headers,
+        responseType: 'blob',
+      });
+      const url = URL.createObjectURL(res.data);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `receipt-${receiptId}${ext}`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to download receipt');
     }
   };
 
@@ -316,6 +395,29 @@ function App() {
                 <span className="gauge-limit">{spending.limit}</span>
               </div>
               <div className="gauge-percent">{spending.percentUsed.toFixed(1)}%</div>
+              {spending.categories && spending.categories.length > 0 && (
+                <div className="category-breakdown" style={{ marginTop: '1rem' }}>
+                  <h3 style={{ fontSize: '0.9rem', marginBottom: '0.5rem' }}>By Category</h3>
+                  {spending.categories.map((cat) => (
+                    <div
+                      key={cat.category}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        fontSize: '0.85rem',
+                        padding: '0.2rem 0',
+                      }}
+                    >
+                      <span>{cat.category}</span>
+                      <span>
+                        {cat.spent}
+                        {cat.limit ? ` / ${cat.limit}` : ''}
+                        {cat.percentUsed !== null ? ` (${cat.percentUsed.toFixed(1)}%)` : ''}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -335,6 +437,38 @@ function App() {
             </button>
           </div>
         </div>
+
+        {/* Treasury Agents (#1154) */}
+        {treasuryAgents.length > 0 && (
+          <div className="card card-full">
+            <h2>Treasury Agents ({treasuryAgents.length})</h2>
+            <div className="approvals-list">
+              {treasuryAgents.map((agent) => (
+                <div key={agent.agentId} className="approval-item">
+                  <div className="approval-info">
+                    <div className="approval-type">
+                      {agent.name} ({agent.agentId})
+                    </div>
+                    <div className="approval-amount">
+                      {Object.entries(agent.limits)
+                        .map(([asset, lim]) => `${asset}: ${agent.spent[asset] ?? '0'} / ${lim}`)
+                        .join(' · ')}
+                    </div>
+                    <div className="approval-time">{agent.paused ? 'Paused' : 'Running'}</div>
+                  </div>
+                  <div className="approval-actions">
+                    <button
+                      onClick={() => toggleAgentPause(agent.agentId, agent.paused)}
+                      className={`btn btn-sm ${agent.paused ? 'btn-success' : 'btn-danger'}`}
+                    >
+                      {agent.paused ? 'Resume' : 'Pause'}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Pending Approvals */}
         <div className="card card-full">
@@ -379,18 +513,49 @@ function App() {
             <p className="empty-state">No task history</p>
           ) : (
             <div className="tasks-list">
-              {tasks.map((task, index) => (
-                <div key={index} className={`task-item ${task.success ? 'success' : 'failure'}`}>
-                  <div className="task-info">
-                    <div className="task-type">{task.taskType}</div>
-                    <div className="task-time">{new Date(task.timestamp).toLocaleString()}</div>
+              {tasks.map((task, index) => {
+                const explorerUrl = safeExplorerUrl(task.explorerUrl);
+                const openExplorer = () => {
+                  if (explorerUrl) window.open(explorerUrl, '_blank', 'noopener,noreferrer');
+                };
+                return (
+                  <div
+                    key={index}
+                    className={`task-item ${task.success ? 'success' : 'failure'}${explorerUrl ? ' clickable' : ''}`}
+                    {...(explorerUrl
+                      ? {
+                          role: 'link',
+                          tabIndex: 0,
+                          title: 'View transaction on block explorer',
+                          onClick: openExplorer,
+                          onKeyDown: (e: React.KeyboardEvent) => {
+                            if (e.key === 'Enter') openExplorer();
+                          },
+                        }
+                      : {})}
+                  >
+                    <div className="task-info">
+                      <div className="task-type">{task.taskType}</div>
+                      <div className="task-time">{new Date(task.timestamp).toLocaleString()}</div>
+                    </div>
+                    <div className={`task-status ${task.success ? 'success' : 'failure'}`}>
+                      {task.success ? '✓ Success' : '✗ Failed'}
+                    </div>
+                    {explorerUrl && (
+                      <a
+                        className="task-explorer-link"
+                        href={explorerUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        View on explorer ↗
+                      </a>
+                    )}
+                    {task.error && <div className="task-error">{task.error}</div>}
                   </div>
-                  <div className={`task-status ${task.success ? 'success' : 'failure'}`}>
-                    {task.success ? '✓ Success' : '✗ Failed'}
-                  </div>
-                  {task.error && <div className="task-error">{task.error}</div>}
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

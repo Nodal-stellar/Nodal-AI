@@ -156,31 +156,30 @@ describe('executePlan', () => {
 
   // ── Expired plan ───────────────────────────────────────────────────────
 
-  it('returns PLAN_EXPIRED without calling agent when plan is expired', async () => {
+  it('returns status expired without calling agent when plan is expired', async () => {
     const agent = makeAgent([]);
     const expiredPlan = makePlan({
       expiresAt: new Date(Date.now() - 1000).toISOString(),
     });
 
-    const results = await executePlan(agent, expiredPlan);
+    const { status, results } = await executePlan(agent, expiredPlan);
 
-    expect(results).toHaveLength(1);
-    expect(results[0]!.success).toBe(false);
-    expect(results[0]!.errorType).toBe('PLAN_EXPIRED');
+    expect(status).toBe('expired');
+    expect(results).toEqual([]);
     expect(agent.runSequence).not.toHaveBeenCalled();
   });
 
   // ── Denied confirmation ────────────────────────────────────────────────
 
-  it('returns PLAN_DENIED when confirm handler returns false', async () => {
+  it('returns status denied when confirm handler returns false', async () => {
     const agent = makeAgent([successResult()]);
     const plan = makePlan();
     const deny: ConfirmHandler = async () => false;
 
-    const results = await executePlan(agent, plan, { confirm: deny });
+    const { status, results } = await executePlan(agent, plan, { confirm: deny });
 
-    expect(results[0]!.success).toBe(false);
-    expect(results[0]!.errorType).toBe('PLAN_DENIED');
+    expect(status).toBe('denied');
+    expect(results).toEqual([]);
     expect(agent.runSequence).not.toHaveBeenCalled();
   });
 
@@ -192,13 +191,13 @@ describe('executePlan', () => {
     // Handler never resolves — simulates a hanging confirmation UI.
     const neverResolves: ConfirmHandler = () => new Promise(() => {});
 
-    const results = await executePlan(agent, plan, {
+    const { status, results } = await executePlan(agent, plan, {
       confirm: neverResolves,
       confirmationTimeoutMs: 50, // 50 ms
     });
 
-    expect(results[0]!.success).toBe(false);
-    expect(results[0]!.errorType).toBe('PLAN_DENIED');
+    expect(status).toBe('denied');
+    expect(results).toEqual([]);
   });
 
   // ── Auto-confirm (no handler) ──────────────────────────────────────────
@@ -207,7 +206,7 @@ describe('executePlan', () => {
     const agent = makeAgent([successResult()]);
     const plan = makePlan();
 
-    const results = await executePlan(agent, plan);
+    const { results } = await executePlan(agent, plan);
 
     expect(agent.runSequence).toHaveBeenCalledOnce();
     expect(results[0]!.success).toBe(true);
@@ -241,7 +240,7 @@ describe('executePlan', () => {
       ],
     });
 
-    const results = await executePlan(agent, plan, { confirm: async () => true });
+    const { results } = await executePlan(agent, plan, { confirm: async () => true });
 
     expect(results).toHaveLength(2);
     expect(results[0]!.success).toBe(true);
@@ -254,7 +253,7 @@ describe('executePlan', () => {
     const agent = makeAgent([failResult()]);
     const plan = makePlan();
 
-    const results = await executePlan(agent, plan, { confirm: async () => true });
+    const { results } = await executePlan(agent, plan, { confirm: async () => true });
 
     expect(results[0]!.success).toBe(false);
     expect(results[0]!.errorType).toBe('SIMULATED');

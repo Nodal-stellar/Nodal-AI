@@ -10,6 +10,7 @@
 import { createHash } from 'crypto';
 import type Database from 'better-sqlite3';
 import type { AgentResult } from './agent';
+import type { SignedPaymentReceipt } from './receipts';
 import * as sqlite from './db/sqlite';
 import { createLogger } from './utils/logger';
 
@@ -36,8 +37,7 @@ export function saveResult(result: PersistedResult): void {
  * compare correctly as plain strings, so no numeric conversion is needed.
  */
 export function pruneResults(beforeIso: string): number {
-  const result = getDb().prepare(`DELETE FROM agent_results WHERE timestamp < ?`).run(beforeIso);
-  return result.changes;
+  return sqlite.pruneResults(beforeIso);
 }
 
 export function getResults(limit = 100, offset = 0): PersistedResult[] {
@@ -58,7 +58,8 @@ export type AuditEventType =
   | 'agent_paused'
   | 'agent_resumed'
   | 'trigger_fired'
-  | 'plan_confirmed';
+  | 'plan_confirmed'
+  | 'mandate_verified';
 
 export interface AuditEntry {
   ts: string;
@@ -227,6 +228,8 @@ export interface TrackedSpendingRecord {
   assetKey: string | null;
   stroops: bigint;
   timestamp: number;
+  category?: string | null;
+  agentId?: string | null;
 }
 
 export function saveTrackedSpendingRecord(
@@ -258,9 +261,7 @@ export function loadAgentState(key: string): string | undefined {
  * session sweeper to find channels without knowing their ids up front.
  */
 export function listAgentStateByPrefix(prefix: string): Array<{ key: string; value: string }> {
-  return getDb()
-    .prepare(`SELECT key, value FROM agent_state WHERE substr(key, 1, ?) = ?`)
-    .all(prefix.length, prefix) as Array<{ key: string; value: string }>;
+  return sqlite.listAgentStateByPrefix(prefix);
 }
 
 // ─── Pending approvals (#736) ─────────────────────────────────────────────────
@@ -288,7 +289,9 @@ export interface ApprovalAuditRow {
   ts: number;
 }
 
-export function savePendingApproval(approval: Omit<PendingApproval, 'status' | 'decidedAt'>): void {
+export function savePendingApproval(
+  approval: Omit<PendingApproval, 'status' | 'decidedAt' | 'decidedBy'>
+): void {
   sqlite.savePendingApproval(approval);
 }
 
@@ -306,7 +309,25 @@ export function decideApproval(
   now: number = Date.now(),
   decidedBy: string | null = null
 ): boolean {
-  return sqlite.decideApproval(id, decision, now);
+  return sqlite.decideApproval(id, decision, now, decidedBy);
+}
+
+/**
+ * Record a distinct approver's "approve" vote for a held task (#954).
+ * @returns the number of distinct approvers who have voted so far.
+ */
+export function recordApprovalVote(id: string, approver: string, now: number = Date.now()): number {
+  return sqlite.recordApprovalVote(id, approver, now);
+}
+
+/** Names of every approver who has voted "approve" on a held task so far. */
+export function getApprovalVotes(id: string): string[] {
+  return sqlite.getApprovalVotes(id);
+}
+
+/** Drop approvals decided or expired before `beforeMs` (#963). */
+export function pruneDecidedApprovals(beforeMs: number): number {
+  return sqlite.pruneDecidedApprovals(beforeMs);
 }
 
 export function expirePendingApprovals(now: number = Date.now()): string[] {
@@ -318,6 +339,34 @@ export function getApprovalAuditLog(): ApprovalAuditRow[] {
 }
 
 // ─── Payment idempotency keys ─────────────────────────────────────────────────
+
+/**
+ * How long an in_progress claim holds a key. If the worker crashes mid-flight
+ * the claim expires after this window and the key can be claimed again, so a
+ * crash can never permanently brick a key (#951).
+ */
+export const IDEMPOTENCY_IN_PROGRESS_TTL_MS = 5 * 60 * 1000;
+
+export type IdempotencyClaim =
+  | { status: 'claimed' }
+  | { status: 'in_progress' }
+  | { status: 'conflict' }
+  | { status: 'cached'; result: AgentResult };
+
+/** Atomically claim an idempotency key before executing (#951). */
+export function claimIdempotencyKey(
+  key: string,
+  taskType: string,
+  payload: unknown,
+  inProgressTtlMs: number = IDEMPOTENCY_IN_PROGRESS_TTL_MS
+): IdempotencyClaim {
+  return sqlite.claimIdempotencyKey(key, taskType, payload, inProgressTtlMs);
+}
+
+/** Release an in_progress claim without caching a result (#950). */
+export function releaseIdempotencyKey(key: string): void {
+  sqlite.releaseIdempotencyKey(key);
+}
 
 export function getIdempotencyResult(
   key: string,
@@ -355,6 +404,97 @@ export function pruneX402RateRecords(cutoffMs: number): void {
 
 export function clearX402RateRecords(): void {
   sqlite.clearX402RateRecords();
+}
+
+// ─── Signed payment receipts (#1147) ─────────────────────────────────────────
+
+export function saveReceipt(signed: SignedPaymentReceipt): void {
+  sqlite.saveReceipt(signed);
+}
+
+export function getReceipt(id: string): SignedPaymentReceipt | undefined {
+  return sqlite.getReceipt(id);
+}
+
+export function getReceiptByTxHash(txHash: string): SignedPaymentReceipt | undefined {
+  return sqlite.getReceiptByTxHash(txHash);
+}
+
+export function listReceipts(limit = 50, offset = 0): SignedPaymentReceipt[] {
+  return sqlite.listReceipts(limit, offset);
+}
+
+// ─── Accounting export (#1148) ───────────────────────────────────────────────
+
+export interface SpendingExportFilter {
+  from?: string;
+  to?: string;
+  category?: string;
+  agentId?: string;
+}
+
+export interface SpendingExportRow {
+  date: string;
+  asset: string;
+  amount: string;
+  fiatValue: string;
+  destination: string;
+  memo: string;
+  taskType: string;
+  category: string;
+  txHash: string;
+  approvalId: string;
+}
+
+export function getSpendingExportRows(
+  filter: SpendingExportFilter = {},
+  db?: Database.Database
+): SpendingExportRow[] {
+  return sqlite.getSpendingExportRows(filter, db);
+}
+
+const SPENDING_CSV_HEADERS = [
+  'date',
+  'asset',
+  'amount',
+  'fiat_value',
+  'destination',
+  'memo',
+  'task_type',
+  'category',
+  'tx_hash',
+  'approval_id',
+] as const;
+
+function escapeCsvCell(value: string): string {
+  if (/[",\r\n]/.test(value)) {
+    return `"${value.replace(/"/g, '""')}"`;
+  }
+  return value;
+}
+
+/** Format spending export rows as an RFC 4180 CSV (QuickBooks/Xero friendly). */
+export function formatSpendingCsv(rows: SpendingExportRow[]): string {
+  const lines: string[] = [SPENDING_CSV_HEADERS.join(',')];
+  for (const row of rows) {
+    lines.push(
+      [
+        row.date,
+        row.asset,
+        row.amount,
+        row.fiatValue,
+        row.destination,
+        row.memo,
+        row.taskType,
+        row.category,
+        row.txHash,
+        row.approvalId,
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    );
+  }
+  return `${lines.join('\n')}\n`;
 }
 
 // ─── Test hook ────────────────────────────────────────────────────────────────
@@ -403,7 +543,7 @@ export function computePlanHash(tasks: unknown): string {
 
 /** Persist a newly created plan in `pending` status and write a `created` audit row. */
 export function savePlan(plan: Omit<PersistedPlan, 'status'>): PersistedPlan {
-  const db = getDb();
+  const db = sqlite.getDb();
   const persist = db.transaction((): PersistedPlan => {
     db.prepare(
       `INSERT INTO plans (id, hash, tasks, preview, status, createdAt, expiresAt)
@@ -419,7 +559,7 @@ export function savePlan(plan: Omit<PersistedPlan, 'status'>): PersistedPlan {
 
 /** Load a single plan by id. Returns undefined when not found. */
 export function getPlan(id: string): PersistedPlan | undefined {
-  return getDb()
+  return sqlite.getDb()
     .prepare(`SELECT id, hash, tasks, preview, status, createdAt, expiresAt FROM plans WHERE id = ?`)
     .get(id) as PersistedPlan | undefined;
 }
@@ -434,7 +574,7 @@ export function getPlan(id: string): PersistedPlan | undefined {
  * @returns true when this call made the transition, false otherwise.
  */
 export function confirmPlan(id: string, now: string = new Date().toISOString()): boolean {
-  const db = getDb();
+  const db = sqlite.getDb();
   const confirm = db.transaction((): boolean => {
     const info = db
       .prepare(
@@ -457,7 +597,7 @@ export function confirmPlan(id: string, now: string = new Date().toISOString()):
  * @returns true when this call made the transition, false otherwise.
  */
 export function cancelPlan(id: string, now: string = new Date().toISOString()): boolean {
-  const db = getDb();
+  const db = sqlite.getDb();
   const cancel = db.transaction((): boolean => {
     const info = db
       .prepare(`UPDATE plans SET status = 'cancelled' WHERE id = ? AND status = 'pending'`)
@@ -476,7 +616,7 @@ export function cancelPlan(id: string, now: string = new Date().toISOString()): 
  * @param detail - Optional JSON-serialisable detail (e.g. tx hashes).
  */
 export function markPlanExecuted(id: string, detail?: unknown): void {
-  const db = getDb();
+  const db = sqlite.getDb();
   const ts = new Date().toISOString();
   db.transaction(() => {
     db.prepare(`UPDATE plans SET status = 'executed' WHERE id = ? AND status = 'confirmed'`).run(id);
@@ -488,7 +628,7 @@ export function markPlanExecuted(id: string, detail?: unknown): void {
 
 /** Mark a confirmed plan as failed to execute. */
 export function markPlanExecuteFailed(id: string, error: string): void {
-  const db = getDb();
+  const db = sqlite.getDb();
   const ts = new Date().toISOString();
   db.transaction(() => {
     // Revert to pending so the operator can retry.
@@ -504,7 +644,7 @@ export function markPlanExecuteFailed(id: string, error: string): void {
  * @returns ids that were expired in this call.
  */
 export function expireOldPlans(now: string = new Date().toISOString()): string[] {
-  const db = getDb();
+  const db = sqlite.getDb();
   const expire = db.transaction((): string[] => {
     const rows = db
       .prepare(`SELECT id FROM plans WHERE status = 'pending' AND expiresAt <= ?`)
@@ -524,7 +664,7 @@ export function expireOldPlans(now: string = new Date().toISOString()): string[]
 
 /** Full audit trail for a plan, oldest first. */
 export function getPlanAuditLog(planId: string): PlanAuditRow[] {
-  return getDb()
+  return sqlite.getDb()
     .prepare(
       `SELECT id, planId, event, ts, detail FROM plan_audit_log WHERE planId = ? ORDER BY id ASC`
     )

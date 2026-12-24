@@ -77,7 +77,7 @@ import {
   saveTrackedSpendingRecord,
 } from './persistence';
 import { getStorage } from './db/storage';
-import { toStroops, stroopsToString, STROOPS_PER_UNIT } from './utils/amount';
+import { toStroops, tryToStroops, stroopsToString, STROOPS_PER_UNIT } from './utils/amount';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -87,8 +87,41 @@ interface SpendingEntry {
   readonly stroops: bigint;
   readonly assetKey: string;
   readonly timestampMs: number;
+  /** Optional spend category tag (#1149). */
+  readonly category?: string;
+  /** Optional agent identity for multi-agent treasury attribution (#1154). */
+  readonly agentId?: string;
   /** False while a reservation waits for commit() or release() (#729). */
   committed: boolean;
+}
+
+/** Per-category spending cap (#1149). */
+export interface CategoryBudgetConfig {
+  limit: string;
+  /** Rolling window in ms; defaults to the tracker's global windowMs. */
+  windowMs?: number;
+}
+
+interface ResolvedCategoryBudget {
+  limit: string;
+  limitStroops: bigint;
+  windowMs: number;
+}
+
+/** Snapshot of one spend category for dashboards and /spending (#1149). */
+export interface CategoryBreakdownEntry {
+  category: string;
+  /** Canonical 7-decimal string (e.g. "12.5000000"). */
+  spent: string;
+  /** Configured limit string, or null when no cap is set for this category. */
+  limit: string | null;
+  windowMs: number;
+  percentUsed: number | null;
+}
+
+interface ResolvedAgentLimits {
+  limits: Map<string, { raw: string; stroops: bigint }>;
+  windowMs: number;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -196,6 +229,12 @@ export class SpendingTracker {
   /** Committed records and open reservations inside the window, oldest first. */
   private entries: SpendingEntry[] = [];
 
+  /** Per-category spending limits (#1149). */
+  private categoryBudgets = new Map<string, ResolvedCategoryBudget>();
+
+  /** Per-agent spending envelope limits (#1154). */
+  private agentLimits = new Map<string, ResolvedAgentLimits>();
+
   /**
    * In-process mutual exclusion flag (#732). better-sqlite3 is synchronous, so
    * a check + persist + push never yields; the flag guards against a re-entrant
@@ -215,7 +254,7 @@ export class SpendingTracker {
    * after construction does not double-count.
    */
   restore(): void {
-    const cutoff = Date.now() - this.windowMs;
+    const cutoff = Date.now() - this.maxWindowMs();
     try {
       const known = new Set(this.entries.map((e) => e.id));
       let restored = 0;
@@ -227,6 +266,8 @@ export class SpendingTracker {
           // Rows written before per-asset tracking were charged to the default asset.
           assetKey: row.assetKey ?? defaultAssetKey(),
           timestampMs: row.timestamp,
+          ...(row.category ? { category: row.category } : {}),
+          ...(row.agentId ? { agentId: row.agentId } : {}),
           committed: true,
         });
         restored++;
@@ -266,10 +307,59 @@ export class SpendingTracker {
    *
    * @throws if the new cumulative total would exceed the applicable limit.
    */
-  record(amountStr: string, assetKeyStr: string = defaultAssetKey()): void {
+  // ─── Category & per-agent limit configuration (#1149, #1154) ────────────────
+
+  /** Configure a spending budget for a category (#1149). */
+  setCategoryLimit(category: string, limit: string, windowMs: number = this.windowMs): void {
+    this.categoryBudgets.set(category.trim(), {
+      limit,
+      limitStroops: toStroops(limit),
+      windowMs,
+    });
+  }
+
+  /** Replace all configured category budgets from a policy/config map (#1149). */
+  setCategoryLimits(limits: Record<string, CategoryBudgetConfig>): void {
+    this.categoryBudgets.clear();
+    for (const [category, cfg] of Object.entries(limits)) {
+      this.setCategoryLimit(category, cfg.limit, cfg.windowMs ?? this.windowMs);
+    }
+  }
+
+  clearCategoryLimits(): void {
+    this.categoryBudgets.clear();
+  }
+
+  /** Configure per-asset envelope limits for an agent in treasury mode (#1154). */
+  setAgentLimits(
+    agentId: string,
+    limits: Record<string, string>,
+    windowMs: number = this.windowMs
+  ): void {
+    const resolved = new Map<string, { raw: string; stroops: bigint }>();
+    for (const [k, v] of Object.entries(limits)) {
+      resolved.set(k, { raw: v, stroops: toStroops(v) });
+    }
+    this.agentLimits.set(agentId, { limits: resolved, windowMs });
+  }
+
+  removeAgentLimits(agentId: string): void {
+    this.agentLimits.delete(agentId);
+  }
+
+  clearAgentLimits(): void {
+    this.agentLimits.clear();
+  }
+
+  record(
+    amountStr: string,
+    assetKeyStr: string = defaultAssetKey(),
+    category?: string,
+    agentId?: string
+  ): void {
     if (isNaN(Number(amountStr))) return; // let callers handle invalid input
     this.exclusive(() => {
-      this.addEntry(amountStr, assetKeyStr, true);
+      this.addEntry(amountStr, assetKeyStr, true, category, agentId);
     });
   }
 
@@ -321,8 +411,13 @@ export class SpendingTracker {
    *   prospective total (committed + all current holds + amount) would exceed
    *   the applicable limit.
    */
-  reserve(amountStr: string, assetKeyStr: string = defaultAssetKey()): string {
-    return this.exclusive(() => this.addEntry(amountStr, assetKeyStr, false));
+  reserve(
+    amountStr: string,
+    assetKeyStr: string = defaultAssetKey(),
+    category?: string,
+    agentId?: string
+  ): string {
+    return this.exclusive(() => this.addEntry(amountStr, assetKeyStr, false, category, agentId));
   }
 
   /**
@@ -358,14 +453,18 @@ export class SpendingTracker {
 
   /** Return the total committed amount within the current window. */
   total(): number {
-    this.pruneOld(Date.now());
-    return toUnits(this.sum((e) => e.committed));
+    const now = Date.now();
+    this.pruneOld(now);
+    const cutoff = now - this.windowMs;
+    return toUnits(this.sum((e) => e.committed && e.timestampMs >= cutoff));
   }
 
   /** Return the total of committed + reserved amounts within the current window. */
   totalWithReserved(): number {
-    this.pruneOld(Date.now());
-    return toUnits(this.sum(() => true));
+    const now = Date.now();
+    this.pruneOld(now);
+    const cutoff = now - this.windowMs;
+    return toUnits(this.sum((e) => e.timestampMs >= cutoff));
   }
 
   /**
@@ -373,9 +472,12 @@ export class SpendingTracker {
    * Useful for the /spending endpoint.
    */
   totals(): Map<string, bigint> {
-    this.pruneOld(Date.now());
+    const now = Date.now();
+    this.pruneOld(now);
+    const cutoff = now - this.windowMs;
     const map = new Map<string, bigint>();
     for (const entry of this.entries) {
+      if (entry.timestampMs < cutoff) continue;
       map.set(entry.assetKey, (map.get(entry.assetKey) ?? 0n) + entry.stroops);
     }
     return map;
@@ -383,8 +485,75 @@ export class SpendingTracker {
 
   /** Committed + reserved stroops for a single asset within the current window. */
   totalForAsset(key: string): bigint {
-    this.pruneOld(Date.now());
-    return this.sum((e) => e.assetKey === key);
+    const now = Date.now();
+    this.pruneOld(now);
+    const cutoff = now - this.windowMs;
+    return this.sum((e) => e.assetKey === key && e.timestampMs >= cutoff);
+  }
+
+  /** Committed + reserved stroops for a single spend category (#1149). */
+  totalForCategory(category: string, windowMs?: number): bigint {
+    const now = Date.now();
+    this.pruneOld(now);
+    const normalized = category.trim();
+    const effectiveWindow = windowMs ?? this.categoryBudgets.get(normalized)?.windowMs ?? this.windowMs;
+    const cutoff = now - effectiveWindow;
+    return this.sum((e) => e.category === normalized && e.timestampMs >= cutoff);
+  }
+
+  /** Per-category breakdown across all spent and configured categories (#1149). */
+  categoryBreakdown(): CategoryBreakdownEntry[] {
+    const now = Date.now();
+    this.pruneOld(now);
+    const categories = new Set<string>(this.categoryBudgets.keys());
+    for (const e of this.entries) {
+      if (e.category) categories.add(e.category);
+    }
+    return [...categories].sort().map((category) => {
+      const budget = this.categoryBudgets.get(category);
+      const win = budget?.windowMs ?? this.windowMs;
+      const cutoff = now - win;
+      const spentStroops = this.sum((e) => e.category === category && e.timestampMs >= cutoff);
+      const percentUsed =
+        budget && budget.limitStroops > 0n
+          ? (Number(spentStroops) / Number(budget.limitStroops)) * 100
+          : null;
+      return {
+        category,
+        spent: stroopsToString(spentStroops),
+        limit: budget ? budget.limit : null,
+        windowMs: win,
+        percentUsed,
+      };
+    });
+  }
+
+  /** Committed + reserved stroops for an agent (#1154). */
+  totalForAgent(agentId: string, assetKeyStr?: string, windowMs?: number): bigint {
+    const now = Date.now();
+    this.pruneOld(now);
+    const effectiveWindow = windowMs ?? this.agentLimits.get(agentId)?.windowMs ?? this.windowMs;
+    const cutoff = now - effectiveWindow;
+    return this.sum(
+      (e) =>
+        e.agentId === agentId &&
+        e.timestampMs >= cutoff &&
+        (assetKeyStr === undefined || e.assetKey === assetKeyStr)
+    );
+  }
+
+  /** Committed + reserved stroops per asset for an agent (#1154). */
+  agentTotals(agentId: string, windowMs?: number): Map<string, bigint> {
+    const now = Date.now();
+    this.pruneOld(now);
+    const effectiveWindow = windowMs ?? this.agentLimits.get(agentId)?.windowMs ?? this.windowMs;
+    const cutoff = now - effectiveWindow;
+    const map = new Map<string, bigint>();
+    for (const entry of this.entries) {
+      if (entry.agentId !== agentId || entry.timestampMs < cutoff) continue;
+      map.set(entry.assetKey, (map.get(entry.assetKey) ?? 0n) + entry.stroops);
+    }
+    return map;
   }
 
   /**
@@ -402,10 +571,12 @@ export class SpendingTracker {
     windowMs: number;
     oldestTimestamp: number | null;
   } {
-    this.pruneOld(Date.now());
-    const records = this.entries.filter((e) => e.committed);
+    const now = Date.now();
+    this.pruneOld(now);
+    const cutoff = now - this.windowMs;
+    const records = this.entries.filter((e) => e.committed && e.timestampMs >= cutoff);
     return {
-      total: toUnits(this.sum((e) => e.committed)),
+      total: toUnits(this.sum((e) => e.committed && e.timestampMs >= cutoff)),
       recordCount: records.length,
       windowMs: this.windowMs,
       oldestTimestamp: records[0]?.timestampMs ?? null,
@@ -433,21 +604,30 @@ export class SpendingTracker {
    *
    * @returns the new entry's id.
    */
-  private addEntry(amountStr: string, key: string, committed: boolean): string {
+  private addEntry(
+    amountStr: string,
+    key: string,
+    committed: boolean,
+    category?: string,
+    agentId?: string
+  ): string {
     // Throws on invalid format (no parseFloat)
     const stroops = toStroops(amountStr);
     const now = Date.now();
+    const normalizedCategory = category?.trim() || undefined;
     // Show the alert monitor the drained window, so a threshold fired in the
     // previous window can fire again in this one ("once per window", #824).
     if (this.pruneOld(now)) this.checkAlerts(key);
 
-    this.assertWithinLimit(stroops, key);
+    this.assertWithinLimit(stroops, key, normalizedCategory, agentId, now);
 
     const entry: SpendingEntry = {
       id: randomUUID(),
       stroops,
       assetKey: key,
       timestampMs: now,
+      ...(normalizedCategory ? { category: normalizedCategory } : {}),
+      ...(agentId ? { agentId } : {}),
       committed,
     };
     // Persist before pushing so a crash right after cannot lose the spend.
@@ -463,7 +643,13 @@ export class SpendingTracker {
    * the applicable limit. A rejected attempt still counts as the limit being
    * hit for alerting.
    */
-  private assertWithinLimit(stroops: bigint, key: string): void {
+  private assertWithinLimit(
+    stroops: bigint,
+    key: string,
+    category?: string,
+    agentId?: string,
+    now: number = Date.now()
+  ): void {
     const limit = limitForAsset(key);
     if (limit === null) {
       throw new Error(
@@ -483,7 +669,7 @@ export class SpendingTracker {
       );
     }
 
-    const prospective = this.scopeTotal(key) + stroops;
+    const prospective = this.scopeTotal(key, now) + stroops;
     if (prospective > limit) {
       this.notify(prospective, limit);
       throw new Error(
@@ -491,11 +677,55 @@ export class SpendingTracker {
           `${stroopsToString(prospective)}, which exceeds limit ${stroopsToString(limit)}`
       );
     }
+
+    // Per-category budget check (#1149)
+    if (category) {
+      const budget = this.categoryBudgets.get(category);
+      if (budget) {
+        const cutoff = now - budget.windowMs;
+        const catTotal = this.sum((e) => e.category === category && e.timestampMs >= cutoff);
+        const catProspective = catTotal + stroops;
+        if (catProspective > budget.limitStroops) {
+          throw new Error(
+            `Cumulative spending for category "${category}" would reach ` +
+              `${stroopsToString(catProspective)}, which exceeds category limit ${budget.limit}`
+          );
+        }
+      }
+    }
+
+    // Per-agent envelope check (#1154)
+    if (agentId) {
+      const agentCfg = this.agentLimits.get(agentId);
+      if (agentCfg) {
+        const assetCap = agentCfg.limits.get(key) ?? agentCfg.limits.get('*');
+        if (assetCap) {
+          const cutoff = now - agentCfg.windowMs;
+          const isWildcard = !agentCfg.limits.has(key);
+          const agentTotal = this.sum(
+            (e) =>
+              e.agentId === agentId &&
+              e.timestampMs >= cutoff &&
+              (isWildcard || e.assetKey === key)
+          );
+          const agentProspective = agentTotal + stroops;
+          if (agentProspective > assetCap.stroops) {
+            throw new Error(
+              `Cumulative spending for agent "${agentId}" (${isWildcard ? 'all assets' : key}) ` +
+                `would reach ${stroopsToString(agentProspective)}, which exceeds envelope limit ${assetCap.raw}`
+            );
+          }
+        }
+      }
+    }
   }
 
   /** Committed + reserved stroops counted against the limit that applies to `key`. */
-  private scopeTotal(key: string): bigint {
-    return perAssetLimits() ? this.sum((e) => e.assetKey === key) : this.sum(() => true);
+  private scopeTotal(key: string, now: number = Date.now()): bigint {
+    const cutoff = now - this.windowMs;
+    return perAssetLimits()
+      ? this.sum((e) => e.assetKey === key && e.timestampMs >= cutoff)
+      : this.sum((e) => e.timestampMs >= cutoff);
   }
 
   /** Raise threshold alerts for the window total that the limit for `key` covers. */
@@ -536,20 +766,18 @@ export class SpendingTracker {
 
   private persist(entry: SpendingEntry): void {
     try {
+      const record = {
+        id: entry.id,
+        assetKey: entry.assetKey,
+        stroops: entry.stroops,
+        timestamp: entry.timestampMs,
+        ...(entry.category ? { category: entry.category } : {}),
+        ...(entry.agentId ? { agentId: entry.agentId } : {}),
+      };
       if (config.STORAGE_BACKEND === 'postgres') {
-        void getStorage().saveTrackedSpendingRecord({
-          id: entry.id,
-          assetKey: entry.assetKey,
-          stroops: entry.stroops,
-          timestamp: entry.timestampMs,
-        });
+        void getStorage().saveTrackedSpendingRecord(record);
       } else {
-        saveTrackedSpendingRecord({
-          id: entry.id,
-          assetKey: entry.assetKey,
-          stroops: entry.stroops,
-          timestamp: entry.timestampMs,
-        });
+        saveTrackedSpendingRecord(record);
       }
     } catch (err) {
       // A spend that cannot be written down still counts in this process.
@@ -570,8 +798,19 @@ export class SpendingTracker {
     }
   }
 
+  private maxWindowMs(): number {
+    let max = this.windowMs;
+    for (const b of this.categoryBudgets.values()) {
+      if (b.windowMs > max) max = b.windowMs;
+    }
+    for (const a of this.agentLimits.values()) {
+      if (a.windowMs > max) max = a.windowMs;
+    }
+    return max;
+  }
+
   private pruneOld(now: number): boolean {
-    const cutoff = now - this.windowMs;
+    const cutoff = now - this.maxWindowMs();
     // Entries are kept in timestamp order; stale reservations are pruned too
     // (conservative: only once strictly expired).
     let evicted = false;

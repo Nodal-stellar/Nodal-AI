@@ -82,7 +82,6 @@ function makeAuditEntry(overrides: Partial<AuditEntry> = {}): AuditEntry {
     correlationId: 'corr-1',
     taskType: 'stellar_payment',
     txHash: 'a'.repeat(64),
-    envelopeHash: null,
     destination: 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5',
     asset: 'XLM',
     amount: '10',
@@ -552,6 +551,7 @@ describe('Multi-instance Postgres sharing integration test (#957)', () => {
       s1 = new PostgresStorage(pgPool);
       s2 = new PostgresStorage(pgPool);
     } else {
+      _setDb(new Database(':memory:'));
       s1 = new SqliteStorage();
       s2 = new SqliteStorage();
     }

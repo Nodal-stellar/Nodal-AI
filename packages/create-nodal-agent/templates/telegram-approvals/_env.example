@@ -1,0 +1,6 @@
+AGENT_URL=http://localhost:3000
+ADMIN_API_TOKEN=
+# From @BotFather
+TELEGRAM_BOT_TOKEN=
+# Your chat id (message @userinfobot)
+TELEGRAM_CHAT_ID=

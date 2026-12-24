@@ -22,6 +22,7 @@ export type {
   AgentResult,
   AgentResultData,
   AgentEvents,
+  PayFiAgentOptions,
   BuiltinTaskType,
   TaskType,
   TaskPayloadMap,
@@ -68,14 +69,51 @@ export type { Signer } from './signer';
 
 // ─── Persistence ─────────────────────────────────────────────────────────────
 
-export type { AuditEntry, PendingApproval } from './persistence';
+export type {
+  AuditEntry,
+  PendingApproval,
+  SpendingExportFilter,
+  SpendingExportRow,
+} from './persistence';
+
+export { formatSpendingCsv, getSpendingExportRows } from './persistence';
 
 // ─── Spending tracker ─────────────────────────────────────────────────────────
 
 export { assetKey, assetKeyForPaymentAsset } from './spending_tracker';
+export type { CategoryBudgetConfig, CategoryBreakdownEntry } from './spending_tracker';
+
+// ─── Signed payment receipts (#1147) ──────────────────────────────────────────
+
+export {
+  buildTxLink,
+  canonicalizeReceipt,
+  createSignedReceipt,
+  renderReceiptPdf,
+  signReceipt,
+  verifyReceipt,
+} from './receipts';
+export type {
+  PaymentReceiptPayload,
+  ReceiptVerificationResult,
+  SignedPaymentReceipt,
+} from './receipts';
+
+// ─── Multi-agent treasury (#1154) ─────────────────────────────────────────────
+
+export { MultiAgentTreasury, getTreasury, setTreasury } from './policy_account';
+export type { AgentEnvelope, AgentTreasuryStatus, TreasuryDashboard } from './policy_account';
 
 // ─── Utilities ────────────────────────────────────────────────────────────────
 
 export { createLogger, generateCorrelationId } from './utils/logger';
 
 export { toStroops, tryToStroops, stroopsToString, STROOPS_PER_UNIT } from './utils/amount';
+
+// ─── Agent protocols ──────────────────────────────────────────────────────────
+
+export { buildAgentCard, createA2ARouter, callA2AAgent, fetchAgentCard } from './a2a';
+export type { A2AServerOptions, A2ASkill, A2ACallResult, CallA2AOptions } from './a2a';
+
+export { payWithMandate, verifyMandates } from './ap2';
+export type { MandatePresentation, MandateTrust } from './ap2';

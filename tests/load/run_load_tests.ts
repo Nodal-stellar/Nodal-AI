@@ -27,7 +27,6 @@ import autocannon, { Result } from "autocannon";
 import { _setDb } from "../../backend/persistence";
 import { createHealthServer } from "../../backend/server";
 import { PayFiAgent } from "../../backend/agent";
-import { InMemoryApprovalStore, approvalStore } from "../../backend/approval_store";
 
 // ─── Bootstrap mock environment before importing config ──────────────────────
 // These values must be set before backend/config.ts initialises.
@@ -205,7 +204,6 @@ async function main(): Promise<void> {
 
   // Boot in-memory DB and agent
   _setDb(initMemDb());
-  (approvalStore as InMemoryApprovalStore).reset();
 
   const agent  = new PayFiAgent();
   const server = createHealthServer(agent);

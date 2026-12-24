@@ -5,6 +5,7 @@
  * including the secondary mainnet spending cap guard.
  */
 
+import { expectLoggedError } from './helpers/expectLoggedError';
 import { describe, it, test, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -282,6 +283,9 @@ vi.mock('../backend/persistence', () => ({
   getSpendingRecordsSince: vi.fn(() => []),
   pruneSpendingRecords: vi.fn(),
   appendAuditEntry: vi.fn(),
+  saveAgentState: vi.fn(),
+  loadAgentState: vi.fn(),
+  recordAuditDecision: vi.fn(),
   savePendingApproval: vi.fn(),
   getPendingApproval: vi.fn(),
   listPendingApprovals: vi.fn(() => []),
@@ -353,6 +357,9 @@ vi.mock('../backend/config', () => ({
 }));
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
+
+// Many tests here drive a task to failure on purpose, which run() logs.
+beforeEach(() => expectLoggedError(/^Task failed$/));
 
 const DEST = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
 const ISSUER = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';

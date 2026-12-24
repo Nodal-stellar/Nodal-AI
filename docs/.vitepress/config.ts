@@ -1,184 +1,3 @@
-/**
- * docs/.vitepress/config.ts
- *
- * VitePress documentation site configuration for Nodal AI.
- *
- * Versioning strategy
- * ───────────────────
- * - "next" (HEAD / main) is the default browsable version.
- * - Stable releases are linked from the version-picker nav item.
- * - Each stable release has its own "What's New in vX.Y.Z" page under
- *   docs/releases/ generated from CHANGELOG.md at release time.
- *
- * Local preview:
- *   npx vitepress dev docs
- *
- * Production build:
- *   npx vitepress build docs
- *
- * References:
- *   https://vitepress.dev/reference/site-config
- *   https://vitepress.dev/reference/default-theme-config
- */
-
-import { defineConfig } from "vitepress";
-
-// ─── Helpers ──────────────────────────────────────────────────────────────────
-
-/**
- * Released stable versions listed newest-first.
- * Update this list when cutting a new release.  The docs workflow
- * (.github/workflows/docs.yml) also reads CURRENT_RELEASE to generate the
- * matching What's New page automatically.
- */
-const RELEASES: { version: string; label: string }[] = [
-  // { version: "1.0.0", label: "v1.0.0" },   ← uncomment when v1.0.0 is tagged
-];
-
-const VERSION_PICKER_ITEMS = [
-  { text: "next (main)", link: "/" },
-  ...RELEASES.map((r) => ({
-    text: r.label,
-    link: `/releases/whats-new-${r.version}`,
-  })),
-];
-
-// ─── Site config ──────────────────────────────────────────────────────────────
-
-export default defineConfig({
-  title: "Nodal AI",
-  description:
-    "Modular, production-ready Agent Kit for autonomous PayFi flows on the Stellar Network.",
-
-  // Output directory for GitHub Pages deployment
-  outDir: "../dist/docs",
-
-  // Show last-updated timestamp on each page (uses git commit date)
-  lastUpdated: true,
-
-  // Markdown options
-  markdown: {
-    // Render Mermaid diagrams (used in ARCHITECTURE.md and README.md)
-    // VitePress 1.x ships with @mermaid-js support; just enable the theme
-    theme: {
-      light: "github-light",
-      dark: "github-dark",
-    },
-  },
-
-  // ── Theme configuration ───────────────────────────────────────────────────
-  themeConfig: {
-    logo: "/logo.svg",
-    siteTitle: "Nodal AI",
-
-    // ── Version picker ───────────────────────────────────────────────────
-    // Renders a dropdown in the nav bar so users can switch between the
-    // "next" (HEAD) docs and the docs for any tagged release.
-    nav: [
-      { text: "Home", link: "/" },
-      { text: "Architecture", link: "/architecture" },
-      {
-        text: "Tutorials",
-        items: [
-          {
-            text: "AI wallet with spending limits",
-            link: "/tutorials/ai-wallet-with-spending-limits",
-          },
-          {
-            text: "Build a paid AI API with x402",
-            link: "/tutorials/paid-ai-api-with-x402",
-          },
-        ],
-      },
-      {
-        text: "Releases",
-        items: VERSION_PICKER_ITEMS,
-      },
-      {
-        text: "GitHub",
-        link: "https://github.com/Nodal-stellar/Nodal-AI",
-      },
-    ],
-
-    // ── Sidebar ──────────────────────────────────────────────────────────
-    sidebar: [
-      {
-        text: "Getting Started",
-        items: [
-          { text: "Home", link: "/" },
-          { text: "Architecture", link: "/architecture" },
-        ],
-      },
-      {
-        text: "Tutorials",
-        items: [
-          {
-            text: "AI wallet with spending limits",
-            link: "/tutorials/ai-wallet-with-spending-limits",
-          },
-          {
-            text: "Build a paid AI API with x402",
-            link: "/tutorials/paid-ai-api-with-x402",
-          },
-        ],
-      },
-      {
-        text: "Releases",
-        collapsed: false,
-        items: [
-          { text: "What's New", link: "/releases/whats-new" },
-          ...RELEASES.map((r) => ({
-            text: `v${r.version}`,
-            link: `/releases/whats-new-${r.version}`,
-          })),
-        ],
-      },
-      {
-        text: "Reference",
-        items: [
-          { text: "Load Testing", link: "/load-testing" },
-        ],
-      },
-    ],
-
-    // ── Social links ─────────────────────────────────────────────────────
-    socialLinks: [
-      { icon: "github", link: "https://github.com/Nodal-stellar/Nodal-AI" },
-    ],
-
-    // ── Footer ───────────────────────────────────────────────────────────
-    footer: {
-      message: "Released under the MIT License.",
-      copyright: "Copyright © Nodal AI contributors",
-    },
-
-    // ── Edit link ────────────────────────────────────────────────────────
-    editLink: {
-      pattern:
-        "https://github.com/Nodal-stellar/Nodal-AI/edit/main/docs/:path",
-      text: "Edit this page on GitHub",
-    },
-
-    // ── Full-text search (built-in, no Algolia key required) ─────────────
-    search: {
-      provider: "local",
-    },
-  },
-
-  // ── Head tags ─────────────────────────────────────────────────────────────
-  head: [
-    ["meta", { name: "theme-color", content: "#6366f1" }],
-    ["meta", { property: "og:title", content: "Nodal AI — Stellar PayFi Agent Kit" }],
-    [
-      "meta",
-      {
-        property: "og:description",
-        content:
-          "Modular, production-ready Agent Kit for autonomous PayFi flows on the Stellar Network.",
-      },
-    ],
-  ],
-});
 import { defineConfig } from 'vitepress'
 
 const base = process.env.BASE_URL || '/'
@@ -227,6 +46,7 @@ export default defineConfig({
 
     nav: [
       { text: 'Guide', link: '/guide/introduction' },
+      { text: 'Cookbook', link: '/cookbook/' },
       { text: 'API Reference', link: '/guide/api-reference' },
       { text: 'Design', link: '/guide/design' }
     ],
@@ -240,6 +60,7 @@ export default defineConfig({
             { text: 'Comparison', link: '/guide/comparison' },
             { text: 'Installation', link: '/guide/installation' },
             { text: 'Quick Start', link: '/guide/quick-start' },
+            { text: 'Playground', link: '/guide/playground' },
             { text: 'Contributors', link: '/contributors' }
           ]
         },
@@ -250,7 +71,8 @@ export default defineConfig({
             { text: 'Agent Configuration', link: '/guide/agent-config' },
             { text: 'Tools System', link: '/guide/tools' },
             { text: 'Task Type Reference', link: '/guide/task-types/' },
-            { text: 'MCP Server', link: '/guide/mcp' }
+            { text: 'MCP Server', link: '/guide/mcp' },
+            { text: 'Use with AI assistants', link: '/guide/ai-assistants' }
           ]
         },
         {
@@ -260,6 +82,7 @@ export default defineConfig({
             { text: 'Planning & Confirmation', link: '/guide/planning' },
             { text: 'Triggers', link: '/guide/triggers' },
             { text: 'Approvals', link: '/guide/approvals' },
+            { text: 'Chat Approvals', link: '/guide/chat-approvals' },
             { text: 'Tutorial: MCP Client', link: '/tutorials/mcp-client' },
             { text: 'Tutorial: Escrow Trigger', link: '/tutorials/trigger-escrow-release' }
           ]
@@ -290,7 +113,9 @@ export default defineConfig({
         {
           text: 'Design',
           items: [
-            { text: 'On-Chain Policy', link: '/guide/design' }
+            { text: 'On-Chain Policy', link: '/guide/design' },
+            { text: 'A2A Protocol', link: '/design/a2a' },
+            { text: 'AP2 Mandates', link: '/design/ap2' }
           ]
         }
     ],

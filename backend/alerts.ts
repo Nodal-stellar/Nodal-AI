@@ -393,6 +393,8 @@ export function alertApprovalPending(details: {
   taskType: string;
   amount: string;
   expiresAt: string;
+  /** Block-explorer link for the payment's destination account, when known. */
+  destinationUrl?: string;
 }): AlertEvent | null {
   const event = buildEvent(
     'approval_pending',

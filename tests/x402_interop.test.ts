@@ -26,8 +26,9 @@ import { sorobanServer } from '../backend/rpc_client';
 // ─── Mock dependencies ────────────────────────────────────────────────────────
 
 vi.mock('../backend/config', () => {
-  const mockConfig: AgentConfig = {
+  const mockConfig: Partial<AgentConfig> = {
     STELLAR_NETWORK: 'testnet',
+    APPROVAL_THRESHOLDS_MAP: new Map<string, string>(),
     HORIZON_URL: 'https://horizon-testnet.stellar.org',
     SOROBAN_RPC_URL: 'https://soroban-testnet.stellar.org',
     AGENT_PUBLIC_KEY: 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5',
@@ -107,7 +108,6 @@ vi.mock('../backend/config', () => {
     SPENDING_LIMITS_MAP: new Map<string, string>(),
     SPENDING_LIMITS_ALLOW_UNKNOWN: false,
     NANO_RPC_URL: 'http://127.0.0.1:7076',
-    NANO_ENABLED: false,
   };
 
   return {
@@ -218,6 +218,8 @@ function createValidChallenge(overrides: Record<string, unknown> = {}): any {
 const PAID_URL = 'https://api.example.com/data';
 const EURC_ISSUER = 'GDHU6WRG4IEQXM5NZ4BMPKOXHW76MZM4Y2IEMFDVXBSDP6SJY4ITNPP2';
 const EURC_KEY = `EURC:${EURC_ISSUER}`;
+/** Requirements name the asset by its contract, not by CODE:ISSUER. */
+const EURC_SAC = new Asset('EURC', EURC_ISSUER).contractId(Networks.TESTNET);
 const USDC_KEY = 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
 
 /** Temporarily override mutable config fields for one test. */
@@ -557,7 +559,7 @@ describe('x402 v2 Interoperability', () => {
     // #921: the reservation is keyed by the asset actually paid.
     it('reserves a payment in another allowed asset under that asset key', async () => {
       httpClient.getPaymentRequiredResponse.mockReturnValue({
-        accepts: [requirement({ asset: EURC_KEY })],
+        accepts: [requirement({ asset: EURC_SAC })],
       });
       stubPaidServer();
 
@@ -580,7 +582,7 @@ describe('x402 v2 Interoperability', () => {
 
     it('denies an asset missing from SPENDING_LIMITS unless unknown assets are allowed', async () => {
       httpClient.getPaymentRequiredResponse.mockReturnValue({
-        accepts: [requirement({ asset: EURC_KEY })],
+        accepts: [requirement({ asset: EURC_SAC })],
       });
 
       await withConfig(

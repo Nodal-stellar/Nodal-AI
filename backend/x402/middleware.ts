@@ -219,7 +219,7 @@ export function nodalPaywall(
         payTo,
         // Explicit asset so the configured asset (not the library default,
         // USDC) is charged. AssetAmount amounts are in base units (stroops).
-        price: { amount: toStroops(opts.price), asset: assetContract },
+        price: { amount: toStroops(opts.price).toString(), asset: assetContract },
         ...(opts.description ? {} : {}), // description goes in RouteConfig, not PaymentOption
       },
       ...(opts.description ? { description: opts.description } : {}),
@@ -259,6 +259,8 @@ const PaidRouteSchema = z
     payTo: stellarPublicKeySchema('payTo'),
     summary: z.string().optional(),
     description: z.string().optional(),
+    /** Optional spend category tag for buyer-side budgets (#1149). */
+    category: z.string().min(1).optional(),
   })
   .transform((route) => ({
     ...route,
@@ -425,7 +427,7 @@ const DiscoveredOfferSchema = z.object({
 });
 
 /** Read a response body, failing as soon as it exceeds `maxBytes`. */
-async function readLimitedBody(res: globalThis.Response, maxBytes: number): Promise<string> {
+export async function readLimitedBody(res: globalThis.Response, maxBytes: number): Promise<string> {
   const declared = Number(res.headers.get('content-length'));
   if (declared > maxBytes) {
     throw new ValidationError(

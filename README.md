@@ -6,6 +6,18 @@
 
 ---
 
+## Try it in 60 seconds
+
+```bash
+npm install && npm run demo          # throwaway testnet accounts, a paywalled API, and an agent that pays it
+npm create nodal-agent@latest my-agent   # scaffold your own project from a template
+```
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/Nodal-stellar/Nodal-AI)
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/template?template=https://github.com/Nodal-stellar/Nodal-AI)
+
+One-click deploys run a testnet agent; you only paste a testnet secret key. Kubernetes users: see the [Helm chart](./deploy/README.md#kubernetes-helm).
+
 > **Using an AI coding assistant?** Point it at [llms.txt](https://nodal-stellar.github.io/Nodal-AI/llms.txt) or [llms-full.txt](https://nodal-stellar.github.io/Nodal-AI/llms-full.txt).
 
 ## Why Nodal AI?
@@ -18,11 +30,10 @@ In the era of **PayFi**, payments are no longer just passive transfers they are 
 
 ---
 
-## Community
+## Built with Nodal
 
-Ask questions, show what you built and find contributors in the
-[Nodal AI community](https://nodal-stellar.github.io/Nodal-AI/community/): Discord,
-GitHub Discussions and the monthly community call.
+See what others have built, and add your own project, in the
+[showcase gallery](https://nodal-stellar.github.io/Nodal-AI/showcase).
 
 ---
 
@@ -234,6 +245,16 @@ Schema changes are numbered SQL files in [`backend/db/migrations/`](./backend/db
 ```bash
 npm run db:prune
 ```
+
+### Playground
+
+Type a goal, approve the plan and watch the transaction land on testnet, with throwaway accounts:
+
+```bash
+cd apps/playground && npm install && npm start
+```
+
+See [`apps/playground/README.md`](./apps/playground/README.md).
 
 ### Visual Dashboard
 
@@ -619,6 +640,8 @@ Runnable scripts in `scripts/examples/` demonstrate each `TaskType` with real pa
 ```bash
 npx ts-node scripts/examples/<script>.ts
 ```
+
+For short snippets covering one task each (pay an x402 API, cap spending per asset, require approval, paywall an Express route and more), see the [Cookbook](./docs/cookbook/index.md).
 
 ### `send_xlm.ts` — stellar_payment
 

@@ -1,5 +1,25 @@
+# Code owners are requested for review automatically.
+# The last matching pattern wins, so specific paths go below general ones.
+# Today every area has the same owner; add a maintainer's handle to the lines
+# for the areas they review (see docs/community/reviewing.md).
+
+# Default for anything not listed below
+*                        @Dami24-hub
+
+# Areas
+/backend/                @Dami24-hub
+/backend/x402/           @Dami24-hub
+/backend/tools/          @Dami24-hub
+/backend/policy/         @Dami24-hub
+/contracts/              @Dami24-hub
+/clients/python/         @Dami24-hub
+/apps/dashboard/         @Dami24-hub
+/docs/                   @Dami24-hub
+/scripts/                @Dami24-hub
+/.github/                @Dami24-hub
+
 # Security-sensitive files require maintainer review
-backend/config.ts @Dami24-hub
-backend/tools/X402PaymentTool.ts @Dami24-hub
-contracts/escrow/src/lib.rs @Dami24-hub
-SECURITY.md @Dami24-hub
+backend/config.ts                  @Dami24-hub
+backend/tools/X402PaymentTool.ts   @Dami24-hub
+contracts/escrow/src/lib.rs        @Dami24-hub
+SECURITY.md                        @Dami24-hub

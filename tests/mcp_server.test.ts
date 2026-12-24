@@ -29,7 +29,11 @@ import {
   type MCPRequest,
 } from '../backend/mcp/server';
 import { ErrorType } from '../backend/errors';
+import { config } from '../backend/config';
+import { expectLoggedError } from './helpers/expectLoggedError';
 import type { PayFiAgent } from '../backend/agent';
+
+const mcpConfig = config as unknown as { MCP_ALLOW_PAYMENTS?: boolean };
 
 const TOOLS = [
   {
@@ -63,12 +67,12 @@ const toolNames = (result: unknown): string[] =>
   (result as { tools: { name: string }[] }).tools.map((t) => t.name);
 
 beforeEach(() => {
-  delete process.env.MCP_ALLOW_PAYMENTS;
+  mcpConfig.MCP_ALLOW_PAYMENTS = false;
   delete process.env.MCP_PAYMENT_MODE;
 });
 
 afterEach(() => {
-  delete process.env.MCP_ALLOW_PAYMENTS;
+  mcpConfig.MCP_ALLOW_PAYMENTS = false;
   delete process.env.MCP_PAYMENT_MODE;
 });
 
@@ -95,7 +99,7 @@ describe('handleRequest — tools/list', () => {
   });
 
   it('lists value-moving tools when MCP_ALLOW_PAYMENTS=true', async () => {
-    process.env.MCP_ALLOW_PAYMENTS = 'true';
+    mcpConfig.MCP_ALLOW_PAYMENTS = true;
     const { agent } = makeAgent();
     const res = await handleRequest(agent, req('tools/list'));
 
@@ -159,6 +163,7 @@ describe('handleRequest — tools/call', () => {
 
   it('maps a thrown tool error to a JSON-RPC error', async () => {
     const { agent, run } = makeAgent();
+    expectLoggedError(/MCP request failed/);
     run.mockRejectedValue(new Error('exploded'));
     const res = await handleRequest(agent, req('tools/call', { name: 'balance_check' }));
 
@@ -166,7 +171,7 @@ describe('handleRequest — tools/call', () => {
   });
 
   it('routes a value-moving call through approval when payments are enabled', async () => {
-    process.env.MCP_ALLOW_PAYMENTS = 'true';
+    mcpConfig.MCP_ALLOW_PAYMENTS = true;
     const { agent, run } = makeAgent();
     run.mockResolvedValue({
       success: false,

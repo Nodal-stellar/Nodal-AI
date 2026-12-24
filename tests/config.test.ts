@@ -37,7 +37,7 @@ describe('config.ts startup validation', () => {
   let originalEnv: NodeJS.ProcessEnv;
   let exitSpy: any;
   let stderrSpy: any;
-  let _stdoutSpy: any;
+  let stdoutSpy: any;
 
   beforeEach(() => {
     vi.resetModules();
@@ -504,6 +504,7 @@ describe('config.ts — comprehensive env-var validation (issue #444)', () => {
     process.env.STELLAR_NETWORK = 'mainnet';
     process.env.HORIZON_URL = 'https://horizon.stellar.org';
     process.env.SOROBAN_RPC_URL = 'https://soroban-rpc.mainnet.stellar.org';
+    process.env.NANO_ENABLED = 'true';
     process.env.NANO_RPC_URL = 'http://nano-rpc.mainnet.example';
     process.env.AGENT_SPENDING_LIMIT = '100';
 

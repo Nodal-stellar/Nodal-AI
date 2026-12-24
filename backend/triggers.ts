@@ -10,8 +10,17 @@ import { ErrorType } from './errors';
 import { config } from './config';
 import { createLogger } from './utils/logger';
 import { getStorage } from './db/storage';
+import { pruneTriggerEvents as pruneTriggerEventRows } from './db/sqlite';
+import { recordAuditDecision } from './persistence';
+import { tryToStroops } from './utils/amount';
+import { listen as listenContractEvents } from './tools/ContractEventListener';
+import { watchContractStorage, ContractStorageWatcherOptions } from './tools/ContractStorageWatcherTool';
+import { xdr } from '@stellar/stellar-sdk';
 import { alertTriggerFailed } from './alerts';
 import { triggerFiresTotal } from './metrics';
+
+// Re-export for testing
+export { listenContractEvents, watchContractStorage };
 
 const log = createLogger('triggers');
 
@@ -54,19 +63,6 @@ const VALID_TRIGGER_TASK_TYPES: ReadonlySet<TaskType> = new Set<TaskType>([
  */
 function isValueMovingTask(taskType: TaskType): boolean {
   return VALUE_MOVING_TASK_TYPES.has(taskType);
-}
-
-/**
- * Prune trigger_events rows older than the retention period.
- * Must be called with the triggers table locked to avoid race conditions.
- */
-function pruneOldTriggerEvents(): void {
-  const retentionMs = config.TRIGGER_EVENTS_RETENTION_MS ?? 7 * 24 * 60 * 60 * 1000; // 7 days default
-  const cutoff = new Date(Date.now() - retentionMs).toISOString();
-
-  getDb()
-    .prepare('DELETE FROM trigger_events WHERE fired_at < ?')
-    .run(cutoff);
 }
 
 export type TriggerSource = 'payment' | 'contract_event' | 'storage_change';
@@ -125,24 +121,6 @@ function generatePaymentEventId(payment: any): string {
 }
 
 /**
- * Generate a unique event ID from a Soroban contract event.
- * Uses the event's unique ID which is immutable and network-controlled.
- */
-function generateContractEventId(event: any): string {
-  return `contract_event:${event.id}`;
-}
-
-/**
- * Generate a unique event ID from a storage change event.
- * Uses contract ID + key hash + ledger sequence which is immutable.
- */
-function generateStorageChangeEventId(change: StorageChangeEvent): string {
-  // Key hash is derived from the ledger key which uniquely identifies the storage entry
-  const keyHash = change.keyXdr;
-  return `storage_change:${change.keyLedgerKey?.contractId ?? 'unknown'}:${keyHash}`;
-}
-
-/**
  * Record in the audit log that `trigger` fired for `eventId` and is about to
  * run its task (#1022).
  */
@@ -170,8 +148,7 @@ async function recordTriggerFired(triggerId: string, eventId: string): Promise<b
  */
 export function pruneTriggerEvents(beforeIso: string): number {
   try {
-    const result = getDb().prepare('DELETE FROM trigger_events WHERE fired_at < ?').run(beforeIso);
-    return result.changes;
+    return pruneTriggerEventRows(beforeIso);
   } catch {
     // Table doesn't exist yet
     return 0;
@@ -230,9 +207,10 @@ export function matchesFilter(event: unknown, filter: TriggerFilter): boolean {
 export class TriggerManager {
   private triggers: Map<string, Trigger> = new Map();
   private agent: PayFiAgent;
-  private paymentListenerHandle?: any;
-  private contractListenerHandles: Map<string, any> = new Map();
-  private storageWatcherHandles: Map<string, any> = new Map();
+  private unlistenContract?: () => void;
+  private unlistenStorage?: () => void;
+  private contractWatchers = new Map<string, { stop: () => void; triggers: Set<string> }>();
+  private storageWatchers = new Map<string, { stop: () => void; triggers: Set<string> }>();
 
   constructor(agent: PayFiAgent) {
     this.agent = agent;
@@ -255,7 +233,7 @@ export class TriggerManager {
   }
 
   private setupPaymentListener(): void {
-    this.paymentListenerHandle = this.agent.startListening('trigger', async (challenge, rawPayment) => {
+    this.agent.startListening('trigger', async (challenge, rawPayment) => {
       const payment = {
         assetCode: challenge.assetCode,
         assetIssuer: challenge.assetIssuer,
@@ -274,17 +252,8 @@ export class TriggerManager {
         const isNew = await recordTriggerFired(id, eventId);
         if (!isNew) continue;
 
-        // Check spending limit before execution
-        const p = trigger.task.payload as Record<string, unknown>;
-        if (p.amount) {
-          const limitStroops = tryToStroops(config.AGENT_SPENDING_LIMIT);
-          const amountStroops = tryToStroops(String(p.amount));
-          if (amountStroops !== null && limitStroops !== null && amountStroops > limitStroops) {
-            log.warn({ triggerId: id, amount: String(p.amount) }, 'Trigger exceeds spending limit');
-            continue;
-          }
-        }
-
+        // Spending limits and approvals are enforced by agent.run().
+        auditTriggerFired(id, trigger, eventId);
         log.info({ triggerId: id, eventId }, 'Trigger firing');
         await this.runTrigger(trigger);
 
@@ -296,109 +265,112 @@ export class TriggerManager {
   }
 
   private setupContractListener(): void {
-    // Contract events are set up per-contract
-    this.contractListenerHandles = new Map<string, any>();
+    // Group triggers by contractId
+    const contractTriggers = new Map<string, Trigger[]>();
 
-    // Override agent's startContractListener to integrate with triggers
-    const originalStartContractListener = this.agent.startContractListener.bind(this.agent);
-    this.agent.startContractListener = async (
-      contractId: string,
-      eventTypes: string[],
-      onEvent: (event: any) => void,
-    ) => {
-      if (this.contractListenerHandles.has(contractId)) {
-        return; // Already listening to this contract
-      }
+    for (const [id, trigger] of this.triggers) {
+      if (!trigger.enabled || trigger.source !== 'contract_event') continue;
+      if (!trigger.filter.contractId) continue;
+      const triggers = contractTriggers.get(trigger.filter.contractId) ?? [];
+      triggers.push(trigger);
+      contractTriggers.set(trigger.filter.contractId, triggers);
+    }
 
-      const handle = listenContractEvents(contractId, eventTypes, async (event) => {
-        const eventId = generateContractEventId(event);
-        for (const [id, trigger] of this.triggers) {
-          if (!trigger.enabled || trigger.source !== 'contract_event') continue;
-          if (!trigger.filter.contractId || trigger.filter.contractId !== contractId) continue;
-          if (trigger.filter.eventTopics?.length) {
-            const eventTopics = (event.topic as string[]) ?? [];
-            if (!trigger.filter.eventTopics.some((t) => eventTopics.includes(t))) continue;
-          }
+    // Set up a listener for each contractId with contract_event triggers
+    for (const [contractId, triggers] of contractTriggers) {
+      const eventTypes = triggers
+        .map((t) => t.filter.eventTopics ?? [])
+        .flat()
+        .filter((v, i, a) => a.indexOf(v) === i); // dedupe
 
-          const isNew = await recordTriggerFired(id, eventId);
-          if (!isNew) continue;
+      const handle = listenContractEvents(
+        contractId,
+        eventTypes,
+        (event) => {
+          this.handleContractEvent(contractId, event, triggers);
+        },
+        { maxReconnectAttempts: 5 }
+      );
 
-          log.info({ triggerId: id, eventId, contractId }, 'Trigger firing from contract event');
-          await this.runTrigger(trigger);
-
-          // Update last fired
-          trigger.lastFiredAt = new Date().toISOString();
-          await saveTrigger(trigger);
-        }
-        onEvent(event);
-      });
-
-      this.contractListenerHandles.set(contractId, handle);
-    };
-
-    // Override stopContractListener
-    const originalStopContractListener = this.agent.stopContractListener.bind(this.agent);
-    this.agent.stopContractListener = async () => {
-      for (const [contractId, handle] of this.contractListenerHandles) {
-        if (handle && typeof handle === 'function') {
-          handle();
-        } else if (handle?.stop) {
+      this.contractWatchers.set(contractId, {
+        stop: () => {
           handle.stop();
-        }
+          handle.removeAllListeners();
+        },
+        triggers: new Set(triggers.map((t) => t.id)),
+      });
+    }
+
+    this.unlistenContract = () => {
+      for (const { stop } of this.contractWatchers.values()) {
+        stop();
       }
-      this.contractListenerHandles.clear();
-      originalStopContractListener();
+      this.contractWatchers.clear();
     };
   }
 
   private setupStorageListener(): void {
-    // Storage changes are set up per-contract
-    this.storageWatcherHandles = new Map<string, any>();
+    // Group triggers by contractId
+    const contractOptions = new Map<string, ContractStorageWatcherOptions>();
 
-    // Override agent's startStorageWatcher to integrate with triggers
-    const originalStartStorageWatcher = this.agent.startStorageWatcher.bind(this.agent);
-    this.agent.startStorageWatcher = (
-      options: any,
-      onChange: (change: StorageChangeEvent) => void,
-    ) => {
-      const contractId = options.contractId;
-      if (this.storageWatcherHandles.has(contractId)) {
-        return; // Already watching this contract
-      }
+    for (const [id, trigger] of this.triggers) {
+      if (!trigger.enabled || trigger.source !== 'storage_change') continue;
+      if (!trigger.filter.contractId) continue;
+      if (!trigger.filter.storageKey) continue;
 
-      const watcher = watchContractStorage(options);
-      watcher.on('change', async (change: StorageChangeEvent) => {
-        const eventId = generateStorageChangeEventId(change);
-        for (const [id, trigger] of this.triggers) {
-          if (!trigger.enabled || trigger.source !== 'storage_change') continue;
-          if (trigger.filter.storageKey && trigger.filter.storageKey !== change.keyXdr) continue;
+      const contractId = trigger.filter.contractId;
+      const options = contractOptions.get(contractId);
 
-          const isNew = await recordTriggerFired(id, eventId);
-          if (!isNew) continue;
-
-          log.info({ triggerId: id, eventId, contractId }, 'Trigger firing from storage change');
-          await this.runTrigger(trigger);
-
-          // Update last fired
-          trigger.lastFiredAt = new Date().toISOString();
-          await saveTrigger(trigger);
+      if (options) {
+        options.keys.push(trigger.filter.storageKey);
+      } else {
+        // Parse storageKey string to xdr.LedgerKey
+        let keys: (xdr.LedgerKey | xdr.ScVal | string)[] = [];
+        try {
+          keys.push(xdr.LedgerKey.fromXDR(trigger.filter.storageKey, 'base64'));
+        } catch {
+          try {
+            const scVal = xdr.ScVal.fromXDR(trigger.filter.storageKey, 'base64');
+            keys.push(scVal);
+          } catch {
+            keys.push(trigger.filter.storageKey);
+          }
         }
-        onChange(change);
+
+        contractOptions.set(contractId, {
+          contractId,
+          keys,
+          pollIntervalMs: config.CONTRACT_EVENT_POLL_MS || 5000,
+        });
+      }
+    }
+
+    // Set up a watcher for each contractId with storage_change triggers
+    for (const [contractId, options] of contractOptions) {
+      const handle = watchContractStorage(options);
+
+      handle.on('change', (event) => {
+        this.handleStorageChange(contractId, event);
       });
 
-      this.storageWatcherHandles.set(contractId, watcher);
-    };
+      this.storageWatchers.set(contractId, {
+        stop: () => {
+          handle.stop();
+          handle.removeAllListeners();
+        },
+        triggers: new Set(
+          Array.from(this.triggers.values())
+            .filter((t) => t.enabled && t.source === 'storage_change' && t.filter.contractId === contractId)
+            .map((t) => t.id)
+        ),
+      });
+    }
 
-    // Override stopStorageWatcher
-    const originalStopStorageWatcher = this.agent.stopStorageWatcher.bind(this.agent);
-    this.agent.stopStorageWatcher = async () => {
-      for (const [contractId, watcher] of this.storageWatcherHandles) {
-        if (watcher?.stop) {
-          watcher.stop();
-        }
+    this.unlistenStorage = () => {
+      for (const { stop } of this.storageWatchers.values()) {
+        stop();
       }
-      this.storageWatcherHandles.clear();
-      originalStopStorageWatcher();
+      this.storageWatchers.clear();
     };
   }
 
@@ -417,7 +389,7 @@ export class TriggerManager {
     const source = trigger.source;
     try {
       const result = await this.agent.run(trigger.task);
-      const held = result.pendingApproval || result.errorType === ErrorType.PendingApproval;
+      const held = result.errorType === ErrorType.PendingApproval;
       triggerFiresTotal.inc({
         source,
         result: result.success ? 'success' : held ? 'pending_approval' : 'failure',
@@ -441,6 +413,14 @@ export class TriggerManager {
     task: AgentTask;
   }): Promise<Trigger> {
     const { source, filter, task } = options;
+
+    // Anyone can issue an asset with the same code, so a non-native filter that
+    // omits the issuer would fire on a worthless look-alike token.
+    if (filter.assetCode && filter.assetCode !== 'XLM' && !filter.assetIssuer) {
+      throw new Error(
+        `assetIssuer is required for non-XLM asset trigger (assetCode: ${filter.assetCode})`
+      );
+    }
 
     // Validate task type is supported
     if (!VALID_TRIGGER_TASK_TYPES.has(task.type)) {
@@ -527,6 +507,7 @@ export class TriggerManager {
       const isNew = await recordTriggerFired(trigger.id, eventId);
       if (!isNew) continue;
 
+      auditTriggerFired(trigger.id, trigger, eventId);
       log.info({ triggerId: trigger.id, eventId }, 'Contract event trigger firing');
       await this.runTrigger(trigger);
 
@@ -558,6 +539,7 @@ export class TriggerManager {
       const isNew = await recordTriggerFired(id, eventId);
       if (!isNew) continue;
 
+      auditTriggerFired(id, trigger, eventId);
       log.info({ triggerId: id, eventId }, 'Storage change trigger firing');
       await this.runTrigger(trigger);
 

@@ -70,11 +70,14 @@ export type RecipientPrecheckResult =
 
 export class NanoPaymentTool {
   private readonly defaultRpcUrl: string;
-  private seed?: string | undefined;
+  private readonly injectedSeed: string | undefined;
 
-  /** The seed comes from NANO_SEED / NANO_SEED_ARN unless injected (tests). */
+  /**
+   * The seed comes from NANO_SEED / NANO_SEED_ARN unless injected (tests). It
+   * is read when a payment runs, not held on the tool.
+   */
   constructor(seed?: string) {
-    this.seed = seed ?? getNanoSeed();
+    this.injectedSeed = seed;
     this.defaultRpcUrl = config.NANO_RPC_URL;
   }
 
@@ -149,7 +152,8 @@ export class NanoPaymentTool {
         'senderSeed is not accepted in the task payload; configure NANO_SEED or NANO_SEED_ARN'
       );
     }
-    if (!this.seed) {
+    const seed = this.injectedSeed ?? getNanoSeed();
+    if (!seed) {
       throw new ConfigError('Nano payments require NANO_SEED or NANO_SEED_ARN to be configured');
     }
     const parsed = NanoPaymentInputSchema.safeParse(rawInput);
@@ -187,7 +191,7 @@ export class NanoPaymentTool {
     const blockHash = this.generateBlockHash(
       input.recipient,
       input.amountRaw,
-      this.seed
+      seed
     );
 
     // Broadcast send block to Nano node RPC if available

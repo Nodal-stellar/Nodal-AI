@@ -31,14 +31,15 @@ export function createSigner(): Signer {
     case 'vault': {
       const auth = vaultAuth();
       const token = getVaultToken();
-      if (!config.VAULT_ADDR || !config.VAULT_TRANSIT_KEY || (!auth && !token)) {
+      const credentials = auth ? { auth } : token ? { token } : undefined;
+      if (!config.VAULT_ADDR || !config.VAULT_TRANSIT_KEY || !credentials) {
         throw new Error(
           'SIGNER_BACKEND=vault requires VAULT_ADDR, VAULT_TRANSIT_KEY and VAULT_TOKEN to be set'
         );
       }
       return new VaultTransitSigner({
         address: config.VAULT_ADDR,
-        ...(auth ? { auth } : { token }),
+        ...credentials,
         keyName: config.VAULT_TRANSIT_KEY,
         mount: config.VAULT_TRANSIT_MOUNT,
       });

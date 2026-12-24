@@ -30,33 +30,28 @@
  * Port is read from config.HEALTH_PORT (env var HEALTH_PORT, default 3000).
  */
 
-import * as http from "http";
-import { config } from "./config";
-import { getResults } from "./persistence";
-import { horizonServer, sorobanServer } from "./rpc_client";
-import { db } from "./db/client";
-import { handleError } from "./middleware/error_handler";
-import { createLogger } from "./utils/logger";
-import { approvalStore } from "./approval_store";
-import type { PayFiAgent } from "./agent";
-
-const log = createLogger("health-server");
 import * as http from 'http';
 import { createHash, randomUUID, timingSafeEqual } from 'crypto';
 import { config, getAdminApiToken } from './config';
+import { explorerLinksFor } from './explorer';
 import { getResults, type PendingApproval } from './persistence';
 import { horizonServer, sorobanServer } from './rpc_client';
 import { db } from './db/client';
 import { handleError } from './middleware/error_handler';
 import { createLogger } from './utils/logger';
-import { spendingTracker, type PayFiAgent } from './agent';
+import { spendingTracker, type AgentResult, type PayFiAgent } from './agent';
 import { amountToNumber } from './utils/amount';
 import { llmUsage } from './ai/llm';
 import { metricsRegistry, renderMetrics, spendingWindowTotal } from './metrics';
-import { pauseAgent, resumeAgent, isPaused } from './kill_switch';
+import { pauseAgent, resumeAgent, isPaused, pauseSubAgent, resumeSubAgent } from './kill_switch';
 import { assetKey as makeAssetKey } from './spending_tracker';
 import { stroopsToString } from './utils/amount';
 import { getOnChainPolicy } from './policy_account';
+import {
+  DecisionExecutor,
+  getChatApprovalIntegrations,
+  type ChatHandlerResponse,
+} from './chat_approvals';
 
 const log = createLogger('health-server');
 
@@ -229,10 +224,95 @@ function isStrictlyAuthenticated(req: http.IncomingMessage): boolean {
   return Boolean(apiToken()) && isAuthenticated(req);
 }
 
-const HEALTH_PATH = "/health";
-const STATUS_PATH = "/status";
-const APPROVALS_PATH = "/approvals";
-const APPROVALS_ID_RE = /^\/approvals\/([^/?#]+)$/;
+// ─── SSE stream tickets (#965) ─────────────────────────────────────────────
+//
+// An EventSource cannot set an Authorization header, so GET /stream cannot
+// use ordinary Bearer auth. POST /stream/ticket (which *can* use a header,
+// since it's a normal fetch) exchanges the admin token for a short-lived,
+// single-use ticket that's safe to put in the stream URL: it's useless to
+// anyone who captures it from a log after STREAM_TICKET_TTL_MS, and useless
+// a second time to anyone who captures it before that.
+
+const STREAM_TICKET_TTL_MS = 60_000;
+const streamTickets = new Map<string, number>(); // ticket -> expiresAt (epoch ms)
+
+function pruneExpiredStreamTickets(now: number): void {
+  for (const [ticket, expiresAt] of streamTickets) {
+    if (expiresAt <= now) streamTickets.delete(ticket);
+  }
+}
+
+/** Issues a new ticket, valid for one GET /stream connection within STREAM_TICKET_TTL_MS. */
+function issueStreamTicket(): string {
+  const now = Date.now();
+  pruneExpiredStreamTickets(now);
+  const ticket = randomUUID();
+  streamTickets.set(ticket, now + STREAM_TICKET_TTL_MS);
+  return ticket;
+}
+
+/** Consumes `ticket` if (and only if) it exists and has not expired. Always single-use. */
+function consumeStreamTicket(ticket: string): boolean {
+  const expiresAt = streamTickets.get(ticket);
+  streamTickets.delete(ticket); // single-use: gone whether or not it was valid
+  return expiresAt !== undefined && expiresAt > Date.now();
+}
+
+/**
+ * Auth check for GET /stream only: a normal Bearer header (for non-browser
+ * clients that can set one), or a valid `ticket` query parameter minted by
+ * POST /stream/ticket. Never a raw token in the query string (#965).
+ */
+function isStreamAuthenticated(req: http.IncomingMessage): boolean {
+  if (isAuthenticated(req)) return true;
+
+  const url = req.url;
+  if (!url) return false;
+  try {
+    const parsed = new URL(url, `http://${req.headers.host ?? 'localhost'}`);
+    const ticket = parsed.searchParams.get('ticket');
+    return !!ticket && consumeStreamTicket(ticket);
+  } catch {
+    return false;
+  }
+}
+
+// ─── CORS (#966) ────────────────────────────────────────────────────────────
+//
+// Unset CORS_ALLOWED_ORIGINS (default) means no CORS at all: no
+// Access-Control-* header is ever sent, so a cross-origin browser request
+// simply fails the way it always has. When set, only an exact origin on the
+// list gets the preflight response and the Access-Control-Allow-Origin
+// header — the origin is echoed back, never "*", since this API uses
+// credentials (the Bearer token).
+function corsAllowedOrigins(): Set<string> {
+  if (!config.CORS_ALLOWED_ORIGINS) return new Set();
+  return new Set(config.CORS_ALLOWED_ORIGINS.split(',').map((o) => o.trim()));
+}
+
+/**
+ * Sets CORS headers when `req`'s Origin is allowed, and answers an OPTIONS
+ * preflight directly. Returns true when the caller should stop (the request
+ * was an OPTIONS preflight and has already been answered).
+ */
+function applyCors(req: http.IncomingMessage, res: http.ServerResponse): boolean {
+  const origin = req.headers.origin;
+  if (origin && corsAllowedOrigins().has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+  }
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return true;
+  }
+
+  return false;
+}
+
 /** One asset's share of the rolling spending window, as reported by GET /spending. */
 interface SpendingUsage {
   assetKey: string;
@@ -268,6 +348,8 @@ function buildSpendingUsage(): SpendingUsage[] {
 }
 
 const HEALTH_PATH = '/health';
+const LIVEZ_PATH = '/livez';
+const READYZ_PATH = '/readyz';
 const STATUS_PATH = '/status';
 const SPENDING_PATH = '/spending';
 const METRICS_PATH = '/metrics';
@@ -278,6 +360,9 @@ const ADMIN_PAUSE_PATH = '/admin/pause';
 const ADMIN_RESUME_PATH = '/admin/resume';
 // Issue #908 — plan CRUD + confirm/cancel
 const PLANS_PATH = '/plans';
+const RECEIPTS_PATH = '/receipts';
+const EXPORTS_SPENDING_CSV_PATH = '/exports/spending.csv';
+const TREASURY_AGENTS_PATH = '/treasury/agents';
 
 /**
  * True when `req.url`'s pathname (query string stripped) equals `path`.
@@ -291,10 +376,6 @@ function isPath(req: http.IncomingMessage, path: string): boolean {
 /**
  * Creates and returns the health-check HTTP server.
  * Does NOT call `.listen()` — the caller (typically `index.ts`) is responsible
- * for binding to `config.HEALTH_PORT`.
- *
- * @param agent - Optional PayFiAgent instance. When provided, the server also
- *   exposes `GET /approvals` and `POST /approvals/:id` for the approval flow.
  * for binding to `config.HEALTH_PORT`. The approval routes need `agent`; they
  * answer 503 without one.
  */
@@ -303,6 +384,29 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
     // ── CORS preflight (#966) ─────────────────────────────────────────────
     // Applied before any route so every path answers OPTIONS the same way.
     if (applyCors(req, res)) return;
+
+    // ── GET /livez ─────────────────────────────────────────────────────────
+    // Liveness: the event loop answers. Never probes external dependencies,
+    // so a Horizon outage does not make Kubernetes restart every pod.
+    if (req.method === 'GET' && isPath(req, LIVEZ_PATH)) {
+      sendProbe(res, 200, { status: 'ok' });
+      return;
+    }
+
+    // ── GET /readyz ────────────────────────────────────────────────────────
+    // Readiness: local state needed to serve requests (the database). Remote
+    // RPC health stays on /health so a network blip does not drain traffic.
+    if (req.method === 'GET' && isPath(req, READYZ_PATH)) {
+      void checkDatabase().then(
+        (database) =>
+          sendProbe(res, database === 'up' ? 200 : 503, {
+            status: database === 'up' ? 'ok' : 'unavailable',
+            components: { database },
+          }),
+        () => sendProbe(res, 503, { status: 'unavailable' })
+      );
+      return;
+    }
 
     // ── GET /health ────────────────────────────────────────────────────────
     if (req.method === 'GET' && isPath(req, HEALTH_PATH)) {
@@ -344,6 +448,7 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
         windowMs: config.SPENDING_WINDOW_MS,
         percentUsed: limit > 0 ? (total / limit) * 100 : 0,
         usage: buildSpendingUsage(),
+        categories: spendingTracker.categoryBreakdown(),
       });
 
       res.writeHead(200, {
@@ -454,6 +559,14 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
       return;
     }
 
+    // ── POST /integrations/{telegram,slack,discord} ────────────────────────
+    // Chat approval callbacks. Each platform authenticates its own requests
+    // (secret header / signing secret / Ed25519), so no Bearer token here.
+    if (req.method === 'POST' && req.url?.startsWith(INTEGRATIONS_PREFIX)) {
+      void handleChatIntegration(req, res, agent);
+      return;
+    }
+
     // ── POST /admin/pause ──────────────────────────────────────────────────
     if (req.method === 'POST' && isPath(req, ADMIN_PAUSE_PATH)) {
       if (!isStrictlyAuthenticated(req)) {
@@ -478,6 +591,144 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ paused: false }));
       return;
+    }
+
+    // ── GET /exports/spending.csv (#1148) ──────────────────────────────────
+    if (req.method === 'GET' && isPath(req, EXPORTS_SPENDING_CSV_PATH)) {
+      if (!isAuthenticated(req)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      const parsedUrl = new URL(
+        req.url ?? EXPORTS_SPENDING_CSV_PATH,
+        `http://${req.headers.host ?? 'localhost'}`
+      );
+      const from = parsedUrl.searchParams.get('from') ?? undefined;
+      const to = parsedUrl.searchParams.get('to') ?? undefined;
+      const category = parsedUrl.searchParams.get('category') ?? undefined;
+      const agentId = parsedUrl.searchParams.get('agentId') ?? undefined;
+      if ((from && Number.isNaN(Date.parse(from))) || (to && Number.isNaN(Date.parse(to)))) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid from/to date parameter' }));
+        return;
+      }
+      try {
+        const rows = getSpendingExportRows({ from, to, category, agentId });
+        const csv = formatSpendingCsv(rows);
+        res.writeHead(200, {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="spending.csv"',
+          'Content-Length': Buffer.byteLength(csv, 'utf8'),
+        });
+        res.end(csv);
+      } catch (err) {
+        log.error({ msg: 'Failed to export spending CSV', err: String(err) });
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Failed to export spending CSV' }));
+      }
+      return;
+    }
+
+    // ── GET /receipts (#1147) ──────────────────────────────────────────────
+    if (req.method === 'GET' && isPath(req, RECEIPTS_PATH)) {
+      if (!isAuthenticated(req)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      const parsedUrl = new URL(req.url ?? RECEIPTS_PATH, `http://${req.headers.host ?? 'localhost'}`);
+      const limit = Math.min(parseNonNegativeInt(parsedUrl.searchParams.get('limit'), 50), 200);
+      const offset = parseNonNegativeInt(parsedUrl.searchParams.get('offset'), 0);
+      const body = JSON.stringify({ receipts: listReceipts(limit, offset) });
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body),
+      });
+      res.end(body);
+      return;
+    }
+
+    // ── GET /receipts/:id(.pdf|.json) (#1147) ──────────────────────────────
+    if (req.method === 'GET' && req.url?.startsWith(`${RECEIPTS_PATH}/`)) {
+      if (!isAuthenticated(req)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      const pathname = req.url.split('?')[0] ?? '';
+      const rawId = decodeURIComponent(pathname.slice(RECEIPTS_PATH.length + 1));
+      const isPdf = rawId.endsWith('.pdf');
+      const id = rawId.replace(/\.(pdf|json)$/, '');
+      const signed = getReceipt(id);
+      if (!signed) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Receipt not found' }));
+        return;
+      }
+      if (isPdf) {
+        const pdf = renderReceiptPdf(signed);
+        res.writeHead(200, {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': `attachment; filename="receipt-${id.replace(/[^A-Za-z0-9_.-]/g, '_')}.pdf"`,
+          'Content-Length': pdf.byteLength,
+        });
+        res.end(pdf);
+      } else {
+        const body = JSON.stringify(signed, null, 2);
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(body),
+        });
+        res.end(body);
+      }
+      return;
+    }
+
+    // ── GET /treasury/agents (#1154) ───────────────────────────────────────
+    if (req.method === 'GET' && isPath(req, TREASURY_AGENTS_PATH)) {
+      if (!isAuthenticated(req)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      const treasury = agent?.treasury ?? getTreasury();
+      const body = JSON.stringify(
+        treasury
+          ? treasury.getDashboard()
+          : { treasuryAccount: config.AGENT_POLICY_ACCOUNT ?? config.AGENT_PUBLIC_KEY, agents: [] }
+      );
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body),
+      });
+      res.end(body);
+      return;
+    }
+
+    // ── POST /treasury/agents/:id/(pause|resume) (#1154) ───────────────────
+    if (req.method === 'POST' && req.url?.startsWith(`${TREASURY_AGENTS_PATH}/`)) {
+      if (!isStrictlyAuthenticated(req)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      const pathname = req.url.split('?')[0] ?? '';
+      const match = /^\/treasury\/agents\/([^/]+)\/(pause|resume)$/.exec(pathname);
+      if (match) {
+        const targetAgentId = decodeURIComponent(match[1]!);
+        const action = match[2]!;
+        if (action === 'pause') {
+          pauseSubAgent(targetAgentId, 'Paused via HTTP API');
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ agentId: targetAgentId, paused: true }));
+        } else {
+          resumeSubAgent(targetAgentId, 'Resumed via HTTP API');
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ agentId: targetAgentId, paused: false }));
+        }
+        return;
+      }
     }
 
     // ── GET /approvals ─────────────────────────────────────────────────────
@@ -543,6 +794,16 @@ export function startHealthServer(agent?: PayFiAgent): http.Server {
 }
 
 // ─── Route handlers ───────────────────────────────────────────────────────────
+
+function sendProbe(res: http.ServerResponse, status: number, body: Record<string, unknown>): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(payload),
+    'Cache-Control': 'no-store',
+  });
+  res.end(payload);
+}
 
 async function handleHealth(_req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   try {
@@ -642,7 +903,12 @@ function handleResults(req: http.IncomingMessage, res: http.ServerResponse, url:
       MAX_RESULTS_LIMIT
     );
     const offset = parseNonNegativeInt(url.searchParams.get('offset'), 0);
-    const body = JSON.stringify({ results: getResults(limit, offset) });
+    // explorerUrl is derived on read so rows persisted before it existed get links too.
+    const results = getResults(limit, offset).map((r) => ({
+      ...explorerLinksFor(config.STELLAR_NETWORK, r.data),
+      ...r,
+    }));
+    const body = JSON.stringify({ results });
 
     res.writeHead(200, {
       'Content-Type': 'application/json',
@@ -683,6 +949,98 @@ function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
     });
     req.on('error', reject);
   });
+}
+
+const INTEGRATIONS_PREFIX = '/integrations/';
+const MAX_INTEGRATION_BODY_BYTES = 256 * 1024;
+
+/** Read the raw request body (signature checks need the exact bytes). */
+function readRawBody(req: http.IncomingMessage, maxBytes: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('Body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+/** One executor per agent so concurrent presses across platforms are collapsed. */
+const chatExecutors = new WeakMap<PayFiAgent, DecisionExecutor>();
+
+/**
+ * POST /integrations/telegram/webhook, /integrations/slack/interactions,
+ * /integrations/discord/interactions — Approve/Deny callbacks from chat.
+ */
+async function handleChatIntegration(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  agent: PayFiAgent | undefined
+): Promise<void> {
+  const reply = (r: ChatHandlerResponse): void => {
+    res.writeHead(r.status, {
+      'Content-Type': r.contentType ?? 'text/plain',
+      'Content-Length': Buffer.byteLength(r.body),
+    });
+    res.end(r.body);
+    r.followUp?.catch((err: unknown) =>
+      log.error({ msg: 'Chat approval follow-up failed', error: String(err) })
+    );
+  };
+  const json = (status: number, body: unknown): ChatHandlerResponse => ({
+    status,
+    body: JSON.stringify(body),
+    contentType: 'application/json',
+  });
+
+  const path = (req.url ?? '').split('?')[0];
+  const integrations = getChatApprovalIntegrations();
+  const target =
+    path === '/integrations/telegram/webhook'
+      ? integrations.telegram
+      : path === '/integrations/slack/interactions'
+        ? integrations.slack
+        : path === '/integrations/discord/interactions'
+          ? integrations.discord
+          : undefined;
+  if (!target) {
+    reply(json(404, { error: 'Not found' }));
+    return;
+  }
+  if (!agent) {
+    reply(json(503, { error: 'Agent not available' }));
+    return;
+  }
+
+  let raw: string;
+  try {
+    raw = await readRawBody(req, MAX_INTEGRATION_BODY_BYTES);
+  } catch {
+    reply(json(413, { error: 'Body too large' }));
+    return;
+  }
+
+  let executor = chatExecutors.get(agent);
+  if (!executor) {
+    executor = new DecisionExecutor(agent, config.CHAT_APPROVAL_SIGNING_SECRET ?? '');
+    chatExecutors.set(agent, executor);
+  }
+
+  if (target === integrations.telegram && integrations.telegram) {
+    reply(integrations.telegram.handleUpdate(raw, req.headers, executor));
+  } else if (target === integrations.slack && integrations.slack) {
+    reply(integrations.slack.handleInteraction(raw, req.headers, executor));
+  } else if (integrations.discord) {
+    reply(integrations.discord.handleInteraction(raw, req.headers, executor));
+  }
 }
 
 /**
@@ -780,11 +1138,12 @@ let lastSsePaused = false;
 
 function spendingSnapshot(): Record<string, unknown> {
   const status = spendingTracker.getWindowStatus();
-  const limit = parseFloat(config.AGENT_SPENDING_LIMIT);
+  const limit = amountToNumber(config.AGENT_SPENDING_LIMIT);
   return {
     ...status,
     limit,
     percentUsed: status.total > 0 ? (status.total / limit) * 100 : 0,
+    categories: spendingTracker.categoryBreakdown(),
   };
 }
 
@@ -901,165 +1260,19 @@ function handleStream(
   startSseHubIfNeeded(agent);
 
   try {
-    const spendingStatus = spendingTracker.getWindowStatus();
-    const approvals = agent?.listApprovals() ?? [];
-    const paused = isPaused();
-
-    sendEvent('initial', {
-      spending: {
-        ...spendingStatus,
-        limit: amountToNumber(config.AGENT_SPENDING_LIMIT),
-        percentUsed:
-          spendingStatus.total > 0 && amountToNumber(config.AGENT_SPENDING_LIMIT) > 0
-            ? (spendingStatus.total / amountToNumber(config.AGENT_SPENDING_LIMIT)) * 100
-            : 0,
-      },
-      approvals,
-      paused,
+    sseSend(client, 'initial', {
+      spending: spendingSnapshot(),
+      approvals: lastSseApprovals,
+      paused: lastSsePaused,
       timestamp: new Date().toISOString(),
     });
   } catch (err) {
     log.error({ msg: 'Failed to send initial SSE state', err: String(err) });
   }
 
-  // Set up polling for updates (simple approach without event emitter changes)
-  const POLL_INTERVAL_MS = 2000;
-  let lastSpendingTotal = spendingTracker.total();
-  let lastApprovalCount = agent?.listApprovals().length ?? 0;
-  let lastPausedState = isPaused();
-
-  const interval = setInterval(() => {
-    try {
-      // Check for spending changes
-      const currentSpendingTotal = spendingTracker.total();
-      if (currentSpendingTotal !== lastSpendingTotal) {
-        lastSpendingTotal = currentSpendingTotal;
-        const spendingStatus = spendingTracker.getWindowStatus();
-        sendEvent('spending', {
-          ...spendingStatus,
-          limit: amountToNumber(config.AGENT_SPENDING_LIMIT),
-          percentUsed:
-            spendingStatus.total > 0 && amountToNumber(config.AGENT_SPENDING_LIMIT) > 0
-              ? (spendingStatus.total / amountToNumber(config.AGENT_SPENDING_LIMIT)) * 100
-              : 0,
-          timestamp: new Date().toISOString(),
-        });
-      }
-
-      // Check for approval changes
-      if (agent) {
-        const currentApprovals = agent.listApprovals();
-        if (currentApprovals.length !== lastApprovalCount) {
-          lastApprovalCount = currentApprovals.length;
-          sendEvent('approvals', {
-            approvals: currentApprovals,
-            timestamp: new Date().toISOString(),
-          });
-        }
-      }
-
-      // Check for pause/resume changes
-      const currentPaused = isPaused();
-      if (currentPaused !== lastPausedState) {
-        lastPausedState = currentPaused;
-        sendEvent('pause', {
-          paused: currentPaused,
-          timestamp: new Date().toISOString(),
-        });
-      }
-
-      // Send periodic heartbeat
-      sendEvent('heartbeat', { timestamp: new Date().toISOString() });
-    } catch (err) {
-      log.error({ msg: 'SSE polling error', err: String(err) });
-    }
-  }, POLL_INTERVAL_MS);
-
-  // Clean up on client disconnect
   req.on('close', () => {
     sseClients.delete(client);
     stopSseHubIfIdle();
     log.info('SSE client disconnected');
-  });
-}
-
-/**
- * Handle POST /approvals/:id
- *
- * Body JSON: `{ "action": "approve" | "deny" }`
- *
- * - approve → calls agent.executeApproved(id), returns the AgentResult
- * - deny    → calls approvalStore.deny(id), returns the updated entry
- *
- * Both paths are idempotent-safe: attempting to approve/deny an already-
- * processed entry returns 409 Conflict.
- */
-function handleApprovalAction(
-  req: http.IncomingMessage,
-  res: http.ServerResponse,
-  id: string,
-  agent: PayFiAgent
-): void {
-  let body = "";
-  req.on("data", (chunk: Buffer | string) => {
-    body += chunk.toString();
-  });
-  req.on("end", () => {
-    void (async () => {
-      try {
-        let parsed: { action?: string };
-        try {
-          parsed = JSON.parse(body || "{}");
-        } catch {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "Invalid JSON body" }));
-          return;
-        }
-
-        const action = parsed.action;
-        if (action !== "approve" && action !== "deny") {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(
-            JSON.stringify({ error: 'body must contain { "action": "approve" | "deny" }' })
-          );
-          return;
-        }
-
-        if (action === "deny") {
-          const entry = approvalStore.deny(id);
-          const payload = JSON.stringify({ approval: entry });
-          res.writeHead(200, {
-            "Content-Type": "application/json",
-            "Content-Length": Buffer.byteLength(payload),
-          });
-          res.end(payload);
-          return;
-        }
-
-        // action === "approve"
-        const result = await agent.executeApproved(id);
-        const payload = JSON.stringify({ result });
-        res.writeHead(200, {
-          "Content-Type": "application/json",
-          "Content-Length": Buffer.byteLength(payload),
-        });
-        res.end(payload);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        // Distinguish "not found / wrong state" (409) from actual failures (500)
-        const isConflict =
-          message.includes("already") ||
-          message.includes("not found") ||
-          message.includes("expired");
-        const statusCode = isConflict ? 409 : 500;
-        log.error({ msg: "Approval action failed", id, error: message });
-        const payload = JSON.stringify({ error: message });
-        res.writeHead(statusCode, {
-          "Content-Type": "application/json",
-          "Content-Length": Buffer.byteLength(payload),
-        });
-        res.end(payload);
-      }
-    })();
   });
 }

@@ -36,6 +36,7 @@ vi.mock('http', () => ({
 vi.mock('../backend/config', () => ({
   config: {
     STELLAR_NETWORK: 'testnet',
+    APPROVAL_THRESHOLDS_MAP: new Map<string, string>(),
     AGENT_PUBLIC_KEY: 'GTEST1234567890123456789012345678901234567890123456',
     HEALTH_PORT: 3000,
     // server.ts pulls in rpc_client, which builds a Horizon.Server at import

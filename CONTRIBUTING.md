@@ -368,10 +368,15 @@ We are committed to providing a welcoming and inclusive environment for all cont
 
 ---
 
-## Community
+## Reviewing
 
-Chat, the monthly call and the community rules are described in
-[docs/community/index.md](docs/community/index.md).
+What reviewers check, how to give feedback and the response-time goals are in
+[docs/community/reviewing.md](docs/community/reviewing.md).
+
+## Triage and labels
+
+How issues are triaged, what each label means, and the stale-issue policy are
+in [docs/community/triage.md](docs/community/triage.md).
 
 ## Questions?
 

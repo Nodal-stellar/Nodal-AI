@@ -159,7 +159,10 @@ describe('MPP session expiry sweeper', () => {
 
   it('does not touch channels that are already Closed', async () => {
     const opened = await client.openChannel(RECIPIENT, XLM_SAC, '10000000', 60);
-    await client.closeChannel(opened.id);
+    // Closing settles the books locally, then reports that nothing was settled
+    // on-chain (prototype).
+    await expect(client.closeChannel(opened.id)).rejects.toThrow(/no on-chain settlement/);
+    vi.mocked(spendingTracker.release).mockClear();
 
     vi.setSystemTime(new Date(new Date(opened.timeoutAt).getTime() + 1));
     expect(await sweepExpiredChannels()).toEqual([]);
