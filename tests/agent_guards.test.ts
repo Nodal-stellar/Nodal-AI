@@ -566,7 +566,8 @@ describe('PayFiAgent guards', () => {
         payload: { recipient: NANO_DEST, amountRaw: (RAW_PER_XNO / 2n).toString() },
       });
 
-      expect(calls).toEqual([['0.5000000', 'XNO']]);
+      // Amount and asset only: reserve() may also receive a category and an agent id.
+      expect(calls.map((c) => c.slice(0, 2))).toEqual([['0.5000000', 'XNO']]);
       expect(spendingTracker.totalForAsset('XNO')).toBe(5_000_000n);
       expect(spendingTracker.total()).toBe(0.5);
     });
@@ -584,9 +585,8 @@ describe('PayFiAgent guards', () => {
     it('rounds a sub-unit raw amount up, so it is never counted as zero', async () => {
       stubTool('nano_payment');
 
-      expect(await spendsOf({ type: 'nano_payment', payload: { amountRaw: '1' } })).toEqual([
-        ['0.0000001', 'XNO'],
-      ]);
+      const calls = await spendsOf({ type: 'nano_payment', payload: { amountRaw: '1' } });
+      expect(calls.map((c) => c.slice(0, 2))).toEqual([['0.0000001', 'XNO']]);
     });
 
     it('releases the reservation when the send fails', async () => {
