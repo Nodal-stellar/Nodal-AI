@@ -101,6 +101,7 @@ export function isRetryableWebhookError(errOrStatus: unknown): boolean {
 export interface AgentStateEvent {
   event: 'agent.paused' | 'agent.resumed';
   paused: boolean;
+  agentId?: string;
   reason?: string;
   timestamp: string;
 }

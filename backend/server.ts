@@ -44,6 +44,7 @@ const log = createLogger("health-server");
 import * as http from 'http';
 import { createHash, randomUUID, timingSafeEqual } from 'crypto';
 import { config, getAdminApiToken } from './config';
+import { explorerLinksFor } from './explorer';
 import { getResults, type PendingApproval } from './persistence';
 import { horizonServer, sorobanServer } from './rpc_client';
 import { db } from './db/client';
@@ -53,12 +54,15 @@ import { spendingTracker, type PayFiAgent } from './agent';
 import { amountToNumber } from './utils/amount';
 import { llmUsage } from './ai/llm';
 import { metricsRegistry, renderMetrics, spendingWindowTotal } from './metrics';
-import { pauseAgent, resumeAgent, isPaused } from './kill_switch';
+import { pauseAgent, resumeAgent, isPaused, pauseSubAgent, resumeSubAgent } from './kill_switch';
 import { assetKey as makeAssetKey } from './spending_tracker';
 import { stroopsToString } from './utils/amount';
 import { getOnChainPolicy } from './policy_account';
-import { getSellerAnalytics, sellerAnalyticsToCsv } from './x402/analytics';
-import { refund as refundX402Payment } from './x402/refund';
+import {
+  DecisionExecutor,
+  getChatApprovalIntegrations,
+  type ChatHandlerResponse,
+} from './chat_approvals';
 
 const log = createLogger('health-server');
 
@@ -270,6 +274,8 @@ function buildSpendingUsage(): SpendingUsage[] {
 }
 
 const HEALTH_PATH = '/health';
+const LIVEZ_PATH = '/livez';
+const READYZ_PATH = '/readyz';
 const STATUS_PATH = '/status';
 const SPENDING_PATH = '/spending';
 const METRICS_PATH = '/metrics';
@@ -280,6 +286,9 @@ const ADMIN_PAUSE_PATH = '/admin/pause';
 const ADMIN_RESUME_PATH = '/admin/resume';
 // Issue #908 — plan CRUD + confirm/cancel
 const PLANS_PATH = '/plans';
+const RECEIPTS_PATH = '/receipts';
+const EXPORTS_SPENDING_CSV_PATH = '/exports/spending.csv';
+const TREASURY_AGENTS_PATH = '/treasury/agents';
 
 /**
  * True when `req.url`'s pathname (query string stripped) equals `path`.
@@ -305,6 +314,29 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
     // ── CORS preflight (#966) ─────────────────────────────────────────────
     // Applied before any route so every path answers OPTIONS the same way.
     if (applyCors(req, res)) return;
+
+    // ── GET /livez ─────────────────────────────────────────────────────────
+    // Liveness: the event loop answers. Never probes external dependencies,
+    // so a Horizon outage does not make Kubernetes restart every pod.
+    if (req.method === 'GET' && isPath(req, LIVEZ_PATH)) {
+      sendProbe(res, 200, { status: 'ok' });
+      return;
+    }
+
+    // ── GET /readyz ────────────────────────────────────────────────────────
+    // Readiness: local state needed to serve requests (the database). Remote
+    // RPC health stays on /health so a network blip does not drain traffic.
+    if (req.method === 'GET' && isPath(req, READYZ_PATH)) {
+      void checkDatabase().then(
+        (database) =>
+          sendProbe(res, database === 'up' ? 200 : 503, {
+            status: database === 'up' ? 'ok' : 'unavailable',
+            components: { database },
+          }),
+        () => sendProbe(res, 503, { status: 'unavailable' })
+      );
+      return;
+    }
 
     // ── GET /health ────────────────────────────────────────────────────────
     if (req.method === 'GET' && isPath(req, HEALTH_PATH)) {
@@ -346,6 +378,7 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
         windowMs: config.SPENDING_WINDOW_MS,
         percentUsed: limit > 0 ? (total / limit) * 100 : 0,
         usage: buildSpendingUsage(),
+        categories: spendingTracker.categoryBreakdown(),
       });
 
       res.writeHead(200, {
@@ -456,6 +489,14 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
       return;
     }
 
+    // ── POST /integrations/{telegram,slack,discord} ────────────────────────
+    // Chat approval callbacks. Each platform authenticates its own requests
+    // (secret header / signing secret / Ed25519), so no Bearer token here.
+    if (req.method === 'POST' && req.url?.startsWith(INTEGRATIONS_PREFIX)) {
+      void handleChatIntegration(req, res, agent);
+      return;
+    }
+
     // ── POST /admin/pause ──────────────────────────────────────────────────
     if (req.method === 'POST' && isPath(req, ADMIN_PAUSE_PATH)) {
       if (!isStrictlyAuthenticated(req)) {
@@ -482,20 +523,54 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
       return;
     }
 
-    // ── GET /seller/analytics (#1153) ──────────────────────────────────────
-    if (req.method === 'GET' && isPath(req, '/seller/analytics')) {
+    // ── GET /exports/spending.csv (#1148) ──────────────────────────────────
+    if (req.method === 'GET' && isPath(req, EXPORTS_SPENDING_CSV_PATH)) {
       if (!isAuthenticated(req)) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Unauthorized' }));
         return;
       }
-      const parsedUrl = new URL(req.url ?? '/seller/analytics', 'http://localhost');
-      const since = parsedUrl.searchParams.get('since') ?? undefined;
-      const until = parsedUrl.searchParams.get('until') ?? undefined;
-      const rawBucket = parsedUrl.searchParams.get('bucket');
-      const bucket: 'day' | 'hour' = rawBucket === 'hour' ? 'hour' : 'day';
-      const report = getSellerAnalytics({ since, until, bucket });
-      const body = JSON.stringify(report);
+      const parsedUrl = new URL(
+        req.url ?? EXPORTS_SPENDING_CSV_PATH,
+        `http://${req.headers.host ?? 'localhost'}`
+      );
+      const from = parsedUrl.searchParams.get('from') ?? undefined;
+      const to = parsedUrl.searchParams.get('to') ?? undefined;
+      const category = parsedUrl.searchParams.get('category') ?? undefined;
+      const agentId = parsedUrl.searchParams.get('agentId') ?? undefined;
+      if ((from && Number.isNaN(Date.parse(from))) || (to && Number.isNaN(Date.parse(to)))) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Invalid from/to date parameter' }));
+        return;
+      }
+      try {
+        const rows = getSpendingExportRows({ from, to, category, agentId });
+        const csv = formatSpendingCsv(rows);
+        res.writeHead(200, {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="spending.csv"',
+          'Content-Length': Buffer.byteLength(csv, 'utf8'),
+        });
+        res.end(csv);
+      } catch (err) {
+        log.error({ msg: 'Failed to export spending CSV', err: String(err) });
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Failed to export spending CSV' }));
+      }
+      return;
+    }
+
+    // ── GET /receipts (#1147) ──────────────────────────────────────────────
+    if (req.method === 'GET' && isPath(req, RECEIPTS_PATH)) {
+      if (!isAuthenticated(req)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      const parsedUrl = new URL(req.url ?? RECEIPTS_PATH, `http://${req.headers.host ?? 'localhost'}`);
+      const limit = Math.min(parseNonNegativeInt(parsedUrl.searchParams.get('limit'), 50), 200);
+      const offset = parseNonNegativeInt(parsedUrl.searchParams.get('offset'), 0);
+      const body = JSON.stringify({ receipts: listReceipts(limit, offset) });
       res.writeHead(200, {
         'Content-Type': 'application/json',
         'Content-Length': Buffer.byteLength(body),
@@ -504,67 +579,86 @@ export function createHealthServer(agent?: PayFiAgent): http.Server {
       return;
     }
 
-    // ── GET /seller/analytics/csv (#1153) ──────────────────────────────────
-    if (req.method === 'GET' && isPath(req, '/seller/analytics/csv')) {
+    // ── GET /receipts/:id(.pdf|.json) (#1147) ──────────────────────────────
+    if (req.method === 'GET' && req.url?.startsWith(`${RECEIPTS_PATH}/`)) {
       if (!isAuthenticated(req)) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Unauthorized' }));
         return;
       }
-      const parsedUrl = new URL(req.url ?? '/seller/analytics/csv', 'http://localhost');
-      const since = parsedUrl.searchParams.get('since') ?? undefined;
-      const until = parsedUrl.searchParams.get('until') ?? undefined;
-      const csv = sellerAnalyticsToCsv({ since, until });
-      res.writeHead(200, {
-        'Content-Type': 'text/csv; charset=utf-8',
-        'Content-Disposition': 'attachment; filename="seller-analytics.csv"',
-        'Content-Length': Buffer.byteLength(csv),
-      });
-      res.end(csv);
+      const pathname = req.url.split('?')[0] ?? '';
+      const rawId = decodeURIComponent(pathname.slice(RECEIPTS_PATH.length + 1));
+      const isPdf = rawId.endsWith('.pdf');
+      const id = rawId.replace(/\.(pdf|json)$/, '');
+      const signed = getReceipt(id);
+      if (!signed) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Receipt not found' }));
+        return;
+      }
+      if (isPdf) {
+        const pdf = renderReceiptPdf(signed);
+        res.writeHead(200, {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': `attachment; filename="receipt-${id.replace(/[^A-Za-z0-9_.-]/g, '_')}.pdf"`,
+          'Content-Length': pdf.byteLength,
+        });
+        res.end(pdf);
+      } else {
+        const body = JSON.stringify(signed, null, 2);
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(body),
+        });
+        res.end(body);
+      }
       return;
     }
 
-    // ── POST /seller/refunds (#1152) ───────────────────────────────────────
-    if (req.method === 'POST' && isPath(req, '/seller/refunds')) {
+    // ── GET /treasury/agents (#1154) ───────────────────────────────────────
+    if (req.method === 'GET' && isPath(req, TREASURY_AGENTS_PATH)) {
+      if (!isAuthenticated(req)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+      const treasury = agent?.treasury ?? getTreasury();
+      const body = JSON.stringify(
+        treasury
+          ? treasury.getDashboard()
+          : { treasuryAccount: config.AGENT_POLICY_ACCOUNT ?? config.AGENT_PUBLIC_KEY, agents: [] }
+      );
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body),
+      });
+      res.end(body);
+      return;
+    }
+
+    // ── POST /treasury/agents/:id/(pause|resume) (#1154) ───────────────────
+    if (req.method === 'POST' && req.url?.startsWith(`${TREASURY_AGENTS_PATH}/`)) {
       if (!isStrictlyAuthenticated(req)) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Unauthorized' }));
         return;
       }
-      let rawBody = '';
-      req.on('data', (chunk: Buffer | string) => {
-        rawBody += chunk.toString();
-      });
-      req.on('end', () => {
-        void (async () => {
-          try {
-            const parsed = JSON.parse(rawBody || '{}') as {
-              paymentId?: string;
-              amount?: string;
-              reason?: string;
-            };
-            const result = await refundX402Payment(parsed.paymentId ?? '', parsed.amount, {
-              reason: parsed.reason,
-            });
-            const body = JSON.stringify({ refund: result });
-            res.writeHead(200, {
-              'Content-Type': 'application/json',
-              'Content-Length': Buffer.byteLength(body),
-            });
-            res.end(body);
-          } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            const isValidation = err instanceof Error && err.name === 'ValidationError';
-            const payload = JSON.stringify({ error: message });
-            res.writeHead(isValidation ? 400 : 500, {
-              'Content-Type': 'application/json',
-              'Content-Length': Buffer.byteLength(payload),
-            });
-            res.end(payload);
-          }
-        })();
-      });
-      return;
+      const pathname = req.url.split('?')[0] ?? '';
+      const match = /^\/treasury\/agents\/([^/]+)\/(pause|resume)$/.exec(pathname);
+      if (match) {
+        const targetAgentId = decodeURIComponent(match[1]!);
+        const action = match[2]!;
+        if (action === 'pause') {
+          pauseSubAgent(targetAgentId, 'Paused via HTTP API');
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ agentId: targetAgentId, paused: true }));
+        } else {
+          resumeSubAgent(targetAgentId, 'Resumed via HTTP API');
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ agentId: targetAgentId, paused: false }));
+        }
+        return;
+      }
     }
 
     // ── GET /approvals ─────────────────────────────────────────────────────
@@ -630,6 +724,16 @@ export function startHealthServer(agent?: PayFiAgent): http.Server {
 }
 
 // ─── Route handlers ───────────────────────────────────────────────────────────
+
+function sendProbe(res: http.ServerResponse, status: number, body: Record<string, unknown>): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(payload),
+    'Cache-Control': 'no-store',
+  });
+  res.end(payload);
+}
 
 async function handleHealth(_req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   try {
@@ -729,7 +833,12 @@ function handleResults(req: http.IncomingMessage, res: http.ServerResponse, url:
       MAX_RESULTS_LIMIT
     );
     const offset = parseNonNegativeInt(url.searchParams.get('offset'), 0);
-    const body = JSON.stringify({ results: getResults(limit, offset) });
+    // explorerUrl is derived on read so rows persisted before it existed get links too.
+    const results = getResults(limit, offset).map((r) => ({
+      ...explorerLinksFor(config.STELLAR_NETWORK, r.data),
+      ...r,
+    }));
+    const body = JSON.stringify({ results });
 
     res.writeHead(200, {
       'Content-Type': 'application/json',
@@ -770,6 +879,98 @@ function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
     });
     req.on('error', reject);
   });
+}
+
+const INTEGRATIONS_PREFIX = '/integrations/';
+const MAX_INTEGRATION_BODY_BYTES = 256 * 1024;
+
+/** Read the raw request body (signature checks need the exact bytes). */
+function readRawBody(req: http.IncomingMessage, maxBytes: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('Body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+/** One executor per agent so concurrent presses across platforms are collapsed. */
+const chatExecutors = new WeakMap<PayFiAgent, DecisionExecutor>();
+
+/**
+ * POST /integrations/telegram/webhook, /integrations/slack/interactions,
+ * /integrations/discord/interactions — Approve/Deny callbacks from chat.
+ */
+async function handleChatIntegration(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  agent: PayFiAgent | undefined
+): Promise<void> {
+  const reply = (r: ChatHandlerResponse): void => {
+    res.writeHead(r.status, {
+      'Content-Type': r.contentType ?? 'text/plain',
+      'Content-Length': Buffer.byteLength(r.body),
+    });
+    res.end(r.body);
+    r.followUp?.catch((err: unknown) =>
+      log.error({ msg: 'Chat approval follow-up failed', error: String(err) })
+    );
+  };
+  const json = (status: number, body: unknown): ChatHandlerResponse => ({
+    status,
+    body: JSON.stringify(body),
+    contentType: 'application/json',
+  });
+
+  const path = (req.url ?? '').split('?')[0];
+  const integrations = getChatApprovalIntegrations();
+  const target =
+    path === '/integrations/telegram/webhook'
+      ? integrations.telegram
+      : path === '/integrations/slack/interactions'
+        ? integrations.slack
+        : path === '/integrations/discord/interactions'
+          ? integrations.discord
+          : undefined;
+  if (!target) {
+    reply(json(404, { error: 'Not found' }));
+    return;
+  }
+  if (!agent) {
+    reply(json(503, { error: 'Agent not available' }));
+    return;
+  }
+
+  let raw: string;
+  try {
+    raw = await readRawBody(req, MAX_INTEGRATION_BODY_BYTES);
+  } catch {
+    reply(json(413, { error: 'Body too large' }));
+    return;
+  }
+
+  let executor = chatExecutors.get(agent);
+  if (!executor) {
+    executor = new DecisionExecutor(agent, config.CHAT_APPROVAL_SIGNING_SECRET ?? '');
+    chatExecutors.set(agent, executor);
+  }
+
+  if (target === integrations.telegram && integrations.telegram) {
+    reply(integrations.telegram.handleUpdate(raw, req.headers, executor));
+  } else if (target === integrations.slack && integrations.slack) {
+    reply(integrations.slack.handleInteraction(raw, req.headers, executor));
+  } else if (integrations.discord) {
+    reply(integrations.discord.handleInteraction(raw, req.headers, executor));
+  }
 }
 
 /**
@@ -872,6 +1073,7 @@ function spendingSnapshot(): Record<string, unknown> {
     ...status,
     limit,
     percentUsed: status.total > 0 ? (status.total / limit) * 100 : 0,
+    categories: spendingTracker.categoryBreakdown(),
   };
 }
 

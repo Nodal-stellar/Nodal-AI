@@ -10,6 +10,7 @@
 import { createHash } from 'crypto';
 import type Database from 'better-sqlite3';
 import type { AgentResult } from './agent';
+import type { SignedPaymentReceipt } from './receipts';
 import * as sqlite from './db/sqlite';
 import { createLogger } from './utils/logger';
 
@@ -227,6 +228,8 @@ export interface TrackedSpendingRecord {
   assetKey: string | null;
   stroops: bigint;
   timestamp: number;
+  category?: string | null;
+  agentId?: string | null;
 }
 
 export function saveTrackedSpendingRecord(
@@ -355,6 +358,97 @@ export function pruneX402RateRecords(cutoffMs: number): void {
 
 export function clearX402RateRecords(): void {
   sqlite.clearX402RateRecords();
+}
+
+// ─── Signed payment receipts (#1147) ─────────────────────────────────────────
+
+export function saveReceipt(signed: SignedPaymentReceipt): void {
+  sqlite.saveReceipt(signed);
+}
+
+export function getReceipt(id: string): SignedPaymentReceipt | undefined {
+  return sqlite.getReceipt(id);
+}
+
+export function getReceiptByTxHash(txHash: string): SignedPaymentReceipt | undefined {
+  return sqlite.getReceiptByTxHash(txHash);
+}
+
+export function listReceipts(limit = 50, offset = 0): SignedPaymentReceipt[] {
+  return sqlite.listReceipts(limit, offset);
+}
+
+// ─── Accounting export (#1148) ───────────────────────────────────────────────
+
+export interface SpendingExportFilter {
+  from?: string;
+  to?: string;
+  category?: string;
+  agentId?: string;
+}
+
+export interface SpendingExportRow {
+  date: string;
+  asset: string;
+  amount: string;
+  fiatValue: string;
+  destination: string;
+  memo: string;
+  taskType: string;
+  category: string;
+  txHash: string;
+  approvalId: string;
+}
+
+export function getSpendingExportRows(
+  filter: SpendingExportFilter = {},
+  db?: Database.Database
+): SpendingExportRow[] {
+  return sqlite.getSpendingExportRows(filter, db);
+}
+
+const SPENDING_CSV_HEADERS = [
+  'date',
+  'asset',
+  'amount',
+  'fiat_value',
+  'destination',
+  'memo',
+  'task_type',
+  'category',
+  'tx_hash',
+  'approval_id',
+] as const;
+
+function escapeCsvCell(value: string): string {
+  if (/[",\r\n]/.test(value)) {
+    return `"${value.replace(/"/g, '""')}"`;
+  }
+  return value;
+}
+
+/** Format spending export rows as an RFC 4180 CSV (QuickBooks/Xero friendly). */
+export function formatSpendingCsv(rows: SpendingExportRow[]): string {
+  const lines: string[] = [SPENDING_CSV_HEADERS.join(',')];
+  for (const row of rows) {
+    lines.push(
+      [
+        row.date,
+        row.asset,
+        row.amount,
+        row.fiatValue,
+        row.destination,
+        row.memo,
+        row.taskType,
+        row.category,
+        row.txHash,
+        row.approvalId,
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    );
+  }
+  return `${lines.join('\n')}\n`;
 }
 
 // ─── Test hook ────────────────────────────────────────────────────────────────

@@ -396,6 +396,8 @@ const PaidRouteSchema = z
     payTo: stellarPublicKeySchema('payTo'),
     summary: z.string().optional(),
     description: z.string().optional(),
+    /** Optional spend category tag for buyer-side budgets (#1149). */
+    category: z.string().min(1).optional(),
   })
   .transform((route) => ({
     ...route,

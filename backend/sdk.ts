@@ -22,6 +22,7 @@ export type {
   AgentResult,
   AgentResultData,
   AgentEvents,
+  PayFiAgentOptions,
   BuiltinTaskType,
   TaskType,
   TaskPayloadMap,
@@ -68,11 +69,40 @@ export type { Signer } from './signer';
 
 // ─── Persistence ─────────────────────────────────────────────────────────────
 
-export type { AuditEntry, PendingApproval } from './persistence';
+export type {
+  AuditEntry,
+  PendingApproval,
+  SpendingExportFilter,
+  SpendingExportRow,
+} from './persistence';
+
+export { formatSpendingCsv, getSpendingExportRows } from './persistence';
 
 // ─── Spending tracker ─────────────────────────────────────────────────────────
 
 export { assetKey, assetKeyForPaymentAsset } from './spending_tracker';
+export type { CategoryBudgetConfig, CategoryBreakdownEntry } from './spending_tracker';
+
+// ─── Signed payment receipts (#1147) ──────────────────────────────────────────
+
+export {
+  buildTxLink,
+  canonicalizeReceipt,
+  createSignedReceipt,
+  renderReceiptPdf,
+  signReceipt,
+  verifyReceipt,
+} from './receipts';
+export type {
+  PaymentReceiptPayload,
+  ReceiptVerificationResult,
+  SignedPaymentReceipt,
+} from './receipts';
+
+// ─── Multi-agent treasury (#1154) ─────────────────────────────────────────────
+
+export { MultiAgentTreasury, getTreasury, setTreasury } from './policy_account';
+export type { AgentEnvelope, AgentTreasuryStatus, TreasuryDashboard } from './policy_account';
 
 // ─── Utilities ────────────────────────────────────────────────────────────────
 

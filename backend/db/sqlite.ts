@@ -20,8 +20,11 @@ import type {
   PersistedResult,
   SpendingRecord,
   SpendingReservation,
+  SpendingExportFilter,
+  SpendingExportRow,
   TrackedSpendingRecord,
 } from '../persistence';
+import type { SignedPaymentReceipt } from '../receipts';
 import { AUDIT_GENESIS_HASH, computeAuditHash } from '../persistence';
 import type { Trigger, TriggerSource } from '../triggers';
 import type { ReserveSpendingOptions } from './storage';
@@ -249,22 +252,24 @@ export function saveTrackedSpendingRecord(
 ): void {
   getDb()
     .prepare(
-      `INSERT INTO spending_records (amount, timestamp, reservation_id, asset_key, stroops)
-       VALUES (?, ?, ?, ?, ?)`
+      `INSERT INTO spending_records (amount, timestamp, reservation_id, asset_key, stroops, category, agent_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       Number(record.stroops) / 10_000_000,
       record.timestamp,
       record.id,
       record.assetKey,
-      record.stroops.toString()
+      record.stroops.toString(),
+      record.category ?? null,
+      record.agentId ?? null
     );
 }
 
 export function getSpendingRecordsSince(sinceMs: number): TrackedSpendingRecord[] {
   const rows = getDb()
     .prepare(
-      `SELECT id, amount, timestamp, reservation_id, asset_key, stroops
+      `SELECT id, amount, timestamp, reservation_id, asset_key, stroops, category, agent_id
        FROM spending_records
        WHERE timestamp >= ?
        ORDER BY timestamp ASC`
@@ -276,6 +281,8 @@ export function getSpendingRecordsSince(sinceMs: number): TrackedSpendingRecord[
     reservation_id: string | null;
     asset_key: string | null;
     stroops: string | null;
+    category: string | null;
+    agent_id: string | null;
   }>;
 
   return rows.map((r) => ({
@@ -283,6 +290,8 @@ export function getSpendingRecordsSince(sinceMs: number): TrackedSpendingRecord[
     assetKey: r.asset_key,
     stroops: r.stroops !== null ? BigInt(r.stroops) : BigInt(Math.round(r.amount * 10_000_000)),
     timestamp: r.timestamp,
+    ...(r.category !== null ? { category: r.category } : {}),
+    ...(r.agent_id !== null ? { agentId: r.agent_id } : {}),
   }));
 }
 
@@ -608,4 +617,135 @@ export function pruneX402RateRecords(cutoffMs: number): void {
 
 export function clearX402RateRecords(): void {
   getDb().prepare(`DELETE FROM x402_rate_records`).run();
+}
+
+// ─── Signed payment receipts (#1147) ─────────────────────────────────────────
+
+export function saveReceipt(signed: SignedPaymentReceipt): void {
+  const { receipt } = signed;
+  getDb()
+    .prepare(
+      `INSERT OR REPLACE INTO payment_receipts
+         (id, tx_hash, issued_at, signer, category, agent_id, approval_id, json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      receipt.id,
+      receipt.txHash,
+      receipt.issuedAt,
+      signed.signer,
+      receipt.category ?? null,
+      receipt.agentId ?? null,
+      receipt.approvalId ?? null,
+      JSON.stringify(signed)
+    );
+}
+
+export function getReceipt(id: string): SignedPaymentReceipt | undefined {
+  const row = getDb()
+    .prepare(`SELECT json FROM payment_receipts WHERE id = ?`)
+    .get(id) as { json: string } | undefined;
+  return row ? (JSON.parse(row.json) as SignedPaymentReceipt) : undefined;
+}
+
+export function getReceiptByTxHash(txHash: string): SignedPaymentReceipt | undefined {
+  const row = getDb()
+    .prepare(`SELECT json FROM payment_receipts WHERE tx_hash = ? ORDER BY issued_at DESC LIMIT 1`)
+    .get(txHash) as { json: string } | undefined;
+  return row ? (JSON.parse(row.json) as SignedPaymentReceipt) : undefined;
+}
+
+export function listReceipts(limit = 50, offset = 0): SignedPaymentReceipt[] {
+  const rows = getDb()
+    .prepare(`SELECT json FROM payment_receipts ORDER BY issued_at DESC LIMIT ? OFFSET ?`)
+    .all(limit, offset) as Array<{ json: string }>;
+  return rows.map((r) => JSON.parse(r.json) as SignedPaymentReceipt);
+}
+
+// ─── Accounting export (#1148) ───────────────────────────────────────────────
+
+function normalizeFromBound(from: string): string {
+  return /^\d{4}-\d{2}-\d{2}$/.test(from) ? `${from}T00:00:00.000Z` : from;
+}
+
+function normalizeToBound(to: string): string {
+  return /^\d{4}-\d{2}-\d{2}$/.test(to) ? `${to}T23:59:59.999Z` : to;
+}
+
+export function getSpendingExportRows(
+  filter: SpendingExportFilter = {},
+  db: Database.Database = getDb()
+): SpendingExportRow[] {
+  const clauses: string[] = [
+    `(a.eventType IS NULL OR a.eventType = 'tx_signed')`,
+    `a.amount IS NOT NULL`,
+    `a.amount != ''`,
+  ];
+  const params: unknown[] = [];
+
+  if (filter.from) {
+    clauses.push(`a.ts >= ?`);
+    params.push(normalizeFromBound(filter.from));
+  }
+  if (filter.to) {
+    clauses.push(`a.ts <= ?`);
+    params.push(normalizeToBound(filter.to));
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT a.ts, a.asset, a.amount, a.destination, a.taskType, a.txHash, a.detail,
+              r.category AS receiptCategory, r.approval_id AS receiptApprovalId, r.agent_id AS receiptAgentId
+       FROM audit_log a
+       LEFT JOIN payment_receipts r ON r.tx_hash = a.txHash AND a.txHash != ''
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY a.ts ASC, a.id ASC`
+    )
+    .all(...params) as Array<{
+    ts: string;
+    asset: string | null;
+    amount: string;
+    destination: string | null;
+    taskType: string;
+    txHash: string | null;
+    detail: string | null;
+    receiptCategory: string | null;
+    receiptApprovalId: string | null;
+    receiptAgentId: string | null;
+  }>;
+
+  const out: SpendingExportRow[] = [];
+  for (const r of rows) {
+    let detail: Record<string, unknown> = {};
+    if (r.detail) {
+      try {
+        const parsed = JSON.parse(r.detail);
+        if (parsed && typeof parsed === 'object') detail = parsed as Record<string, unknown>;
+      } catch {
+        // ignore non-JSON detail
+      }
+    }
+    const category =
+      r.receiptCategory ?? (typeof detail.category === 'string' ? detail.category : '');
+    const agentId =
+      r.receiptAgentId ?? (typeof detail.agentId === 'string' ? detail.agentId : '');
+
+    if (filter.category && category !== filter.category) continue;
+    if (filter.agentId && agentId !== filter.agentId) continue;
+
+    out.push({
+      date: r.ts,
+      asset: r.asset ?? 'XLM',
+      amount: r.amount,
+      fiatValue: typeof detail.fiatValue === 'string' ? detail.fiatValue : '',
+      destination: r.destination ?? '',
+      memo: typeof detail.memo === 'string' ? detail.memo : '',
+      taskType: r.taskType,
+      category,
+      txHash: r.txHash ?? '',
+      approvalId:
+        r.receiptApprovalId ?? (typeof detail.approvalId === 'string' ? detail.approvalId : ''),
+    });
+  }
+  return out;
 }

@@ -1,0 +1,66 @@
+name: Helm chart
+
+on:
+  pull_request:
+    paths: ['deploy/helm/**', 'Dockerfile', 'backend/server.ts', '.github/workflows/helm.yml']
+  push:
+    branches: [main]
+    paths: ['deploy/helm/**', 'Dockerfile', 'backend/server.ts', '.github/workflows/helm.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-helm@v4
+
+      - name: Lint chart
+        run: |
+          helm lint deploy/helm/nodal-agent --set secret.existingSecret=nodal-agent
+          helm template t deploy/helm/nodal-agent --set secret.existingSecret=nodal-agent > /dev/null
+
+      - name: Build image
+        run: docker build --target production -t nodal-ai:ci .
+
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: nodal
+
+      - name: Load image into kind
+        run: kind load docker-image nodal-ai:ci --name nodal
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Create testnet key secret
+        run: |
+          npm i --no-save --ignore-scripts @stellar/stellar-sdk@16.4.1
+          SECRET=$(node -e "const {Keypair}=require('@stellar/stellar-sdk');const k=Keypair.random();fetch('https://friendbot.stellar.org?addr='+k.publicKey()).then(()=>console.log(k.secret()))")
+          kubectl create secret generic nodal-agent --from-literal=AGENT_SECRET_KEY="$SECRET"
+
+      - name: Install chart
+        run: |
+          helm install nodal deploy/helm/nodal-agent \
+            --set image.repository=nodal-ai --set image.tag=ci --set image.pullPolicy=Never \
+            --set secret.existingSecret=nodal-agent \
+            --wait --timeout 5m
+
+      - name: Probe
+        run: |
+          kubectl port-forward svc/nodal-nodal-agent 3000:80 &
+          sleep 3
+          curl -fsS localhost:3000/livez
+          curl -fsS localhost:3000/readyz
+
+      - name: Debug on failure
+        if: failure()
+        run: |
+          kubectl get pods -o wide
+          kubectl describe pods
+          kubectl logs -l app.kubernetes.io/name=nodal-agent --tail=200
