@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { config } from '../config';
 import { withRetry } from '../rpc_client';
 import { withBackoffGuard } from '../network';
+import { tracedHttpCall } from '../utils/http';
 
 export const StellarTomlInputSchema = z.object({
   domain: z.string().min(1, 'Domain is required'),
@@ -157,7 +158,18 @@ export class StellarTomlTool {
     const url = `https://${domain}/.well-known/stellar.toml`;
     const response = await withBackoffGuard(() =>
       withRetry(
-        () => axios.get(url, { responseType: 'text', timeout: 10_000 }),
+        () =>
+          tracedHttpCall(
+            'GET',
+            url,
+            (traceHeaders) =>
+              axios.get(url, {
+                responseType: 'text',
+                timeout: 10_000,
+                ...(Object.keys(traceHeaders).length > 0 && { headers: traceHeaders }),
+              }),
+            (res) => res.status
+          ),
         config.MAX_RETRIES,
         config.RETRY_DELAY_MS
       )

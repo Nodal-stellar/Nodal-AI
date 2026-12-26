@@ -49,6 +49,7 @@ vi.mock('../backend/config', () => {
       PAYMENT_DESTINATION_POLICY: 'open',
       PAYMENT_DESTINATIONS: [],
       STELLAR_NETWORK: 'testnet',
+      APPROVAL_THRESHOLDS_MAP: new Map<string, string>(),
       HORIZON_URL: 'https://horizon-testnet.stellar.org',
       SOROBAN_RPC_URL: 'https://soroban-testnet.stellar.org',
       AGENT_PUBLIC_KEY: Keypair.fromSecret(secret).publicKey(),

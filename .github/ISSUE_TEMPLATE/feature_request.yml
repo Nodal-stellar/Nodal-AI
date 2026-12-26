@@ -1,0 +1,40 @@
+name: Feature request
+description: Suggest a new feature or improvement for Nodal AI
+title: "[FEATURE] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion. For a rough idea that is not ready to be a request yet, start a thread in [Ideas](https://github.com/Nodal-stellar/Nodal-AI/discussions/categories/ideas) instead.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: A clear and concise description of the feature.
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation
+      description: What problem does it solve, and what use case does it enable?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: How you imagine it working, including any API or config you have in mind.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: dropdown
+    id: contribute
+    attributes:
+      label: Would you like to work on this?
+      options:
+        - "Yes, I would like to implement it"
+        - "Maybe, with guidance"
+        - "No, I am only suggesting it"

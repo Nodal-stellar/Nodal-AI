@@ -14,6 +14,11 @@
  *   nodal_queue_depth                     gauge     tasks waiting for a slot
  *   nodal_rpc_breaker_state{circuit}      gauge     0 closed, 1 half-open, 2 open
  *   nodal_webhook_failures_total          counter   webhooks that were never delivered
+ *   nodal_mcp_calls_total{tool,result}    counter   MCP tools/call requests, by outcome
+ *   nodal_plans_total{status}             counter   planner runs (generated | failed)
+ *   nodal_trigger_fires_total{source,result} counter trigger task runs, by outcome
+ *   nodal_x402_payments_total{result}     counter   x402 payments (settled | failed)
+ *   nodal_mpp_channels{status}            gauge     MPP payment channels by status
  */
 
 import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from 'prom-client';
@@ -71,6 +76,56 @@ export const webhookFailuresTotal = new Counter({
   help: 'Webhook deliveries abandoned after a non-retryable error or exhausted retries',
   registers: [metricsRegistry],
 });
+
+export type McpCallResult = 'success' | 'failure' | 'error' | 'not_found';
+
+export const mcpCallsTotal = new Counter<'tool' | 'result'>({
+  name: 'nodal_mcp_calls_total',
+  help: 'MCP tools/call requests, labelled by tool and outcome',
+  labelNames: ['tool', 'result'],
+  registers: [metricsRegistry],
+});
+
+export type PlanStatus = 'generated' | 'failed';
+
+export const plansTotal = new Counter<'status'>({
+  name: 'nodal_plans_total',
+  help: 'Natural-language plans requested from the planner, labelled by outcome',
+  labelNames: ['status'],
+  registers: [metricsRegistry],
+});
+
+export type TriggerFireResult = 'success' | 'failure' | 'pending_approval';
+
+export const triggerFiresTotal = new Counter<'source' | 'result'>({
+  name: 'nodal_trigger_fires_total',
+  help: 'Trigger task runs, labelled by trigger source and outcome',
+  labelNames: ['source', 'result'],
+  registers: [metricsRegistry],
+});
+
+export type X402PaymentResult = 'settled' | 'failed';
+
+export const x402PaymentsTotal = new Counter<'result'>({
+  name: 'nodal_x402_payments_total',
+  help: 'x402 payments attempted by the agent, labelled by settlement outcome',
+  labelNames: ['result'],
+  registers: [metricsRegistry],
+});
+
+export const mppChannels = new Gauge<'status'>({
+  name: 'nodal_mpp_channels',
+  help: 'MPP payment channels opened by this process, by current status',
+  labelNames: ['status'],
+  registers: [metricsRegistry],
+});
+
+/** Move one MPP channel from status `from` (null when newly opened) to `to`. */
+export function recordMppChannelTransition(from: string | null, to: string): void {
+  if (from === to) return;
+  if (from !== null) mppChannels.dec({ status: from });
+  mppChannels.inc({ status: to });
+}
 
 /** Record a finished task's outcome and, when known, its duration. */
 export function recordTask(type: string, status: TaskStatus, durationSeconds?: number): void {

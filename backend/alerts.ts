@@ -15,6 +15,17 @@
  *   - `repeated_failures`  — N consecutive task failures within a time window.
  *     Fires once per streak; a successful task re-arms it.
  *   - `breaker_open`       — an RPC circuit breaker tripped open.
+ *   - `channel_expired`    — an MPP payment channel reached its timeout and
+ *     was swept to `Expired`, releasing its spending reservation.
+ *   - `agent_paused` / `agent_resumed` — the kill switch was flipped on this
+ *     instance.
+ *   - `approval_pending`   — a payment was held and is waiting for a human
+ *     approval decision.
+ *   - `trigger_failed`     — a trigger fired but its task failed.
+ *
+ * The last four are rate limited: at most ALERT_RATE_LIMIT_MAX alerts per type
+ * (per trigger for `trigger_failed`) within ALERT_RATE_LIMIT_WINDOW_MS; any
+ * beyond that are logged and dropped.
  *
  * Configuration (all optional, read from the environment):
  *   ALERT_WEBHOOK_URL           generic JSON webhook receiving the raw event
@@ -23,6 +34,8 @@
  *   ALERT_SPENDING_THRESHOLDS   comma-separated fractions of the limit (default "0.8,1")
  *   ALERT_FAILURE_THRESHOLD     consecutive failures before alerting (default 5)
  *   ALERT_FAILURE_WINDOW_MS     window the failures must fall within (default 300000)
+ *   ALERT_RATE_LIMIT_MAX        operator alerts allowed per type per window (default 10)
+ *   ALERT_RATE_LIMIT_WINDOW_MS  window for ALERT_RATE_LIMIT_MAX (default 60000)
  *
  * Email has no built-in transport (that would mean a new dependency): register
  * an {@link EmailNotifier} with your own `send` function.
@@ -32,13 +45,22 @@
  */
 
 import axios from 'axios';
+import { config } from './config';
 import { createLogger } from './utils/logger';
 
 const log = createLogger('alerts');
 
 // ─── Event model ──────────────────────────────────────────────────────────────
 
-export type AlertType = 'spending_threshold' | 'repeated_failures' | 'breaker_open';
+export type AlertType =
+  | 'spending_threshold'
+  | 'repeated_failures'
+  | 'breaker_open'
+  | 'channel_expired'
+  | 'agent_paused'
+  | 'agent_resumed'
+  | 'approval_pending'
+  | 'trigger_failed';
 export type AlertSeverity = 'warning' | 'critical';
 
 export interface AlertEvent {
@@ -148,7 +170,7 @@ export function clearNotifiers(): void {
 function loadEnvNotifiers(): void {
   if (envNotifiersLoaded) return;
   envNotifiersLoaded = true;
-  const { ALERT_WEBHOOK_URL, ALERT_SLACK_WEBHOOK_URL, ALERT_DISCORD_WEBHOOK_URL } = process.env;
+  const { ALERT_WEBHOOK_URL, ALERT_SLACK_WEBHOOK_URL, ALERT_DISCORD_WEBHOOK_URL } = config;
   if (ALERT_WEBHOOK_URL) notifiers.push(new WebhookNotifier(ALERT_WEBHOOK_URL));
   if (ALERT_SLACK_WEBHOOK_URL) notifiers.push(new SlackNotifier(ALERT_SLACK_WEBHOOK_URL));
   if (ALERT_DISCORD_WEBHOOK_URL) notifiers.push(new DiscordNotifier(ALERT_DISCORD_WEBHOOK_URL));
@@ -180,19 +202,6 @@ function buildEvent(
 
 // ─── Thresholds ──────────────────────────────────────────────────────────────
 
-function parseThresholds(raw: string | undefined): number[] {
-  const parsed = (raw ?? '0.8,1')
-    .split(',')
-    .map((s) => parseFloat(s.trim()))
-    .filter((n) => Number.isFinite(n) && n > 0);
-  return [...new Set(parsed)].sort((a, b) => a - b);
-}
-
-function parsePositiveInt(raw: string | undefined, fallback: number): number {
-  const n = raw === undefined ? NaN : parseInt(raw, 10);
-  return Number.isInteger(n) && n > 0 ? n : fallback;
-}
-
 // ─── Spending threshold alerts ───────────────────────────────────────────────
 
 /**
@@ -201,10 +210,10 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
  * i.e. once the spends that crossed it have aged out of the window.
  */
 export class SpendingAlertMonitor {
-  private readonly thresholds: number[];
+  private readonly thresholds: readonly number[];
   private readonly fired = new Set<number>();
 
-  constructor(thresholds: number[] = parseThresholds(process.env.ALERT_SPENDING_THRESHOLDS)) {
+  constructor(thresholds: readonly number[] = config.ALERT_SPENDING_THRESHOLDS ?? [0.8, 1]) {
     this.thresholds = thresholds;
   }
 
@@ -266,11 +275,8 @@ export class FailureAlertMonitor {
   private alerted = false;
 
   constructor(
-    private readonly threshold: number = parsePositiveInt(process.env.ALERT_FAILURE_THRESHOLD, 5),
-    private readonly windowMs: number = parsePositiveInt(
-      process.env.ALERT_FAILURE_WINDOW_MS,
-      300_000
-    )
+    private readonly threshold: number = config.ALERT_FAILURE_THRESHOLD ?? 5,
+    private readonly windowMs: number = config.ALERT_FAILURE_WINDOW_MS ?? 300_000
   ) {}
 
   recordFailure(taskType: string, now: number = Date.now()): AlertEvent | null {
@@ -313,6 +319,106 @@ export function alertBreakerOpen(
   });
   void emitAlert(event);
   return event;
+}
+
+// ─── Operator event alerts ───────────────────────────────────────────────────
+
+/**
+ * Sliding-window limiter: allows at most `max` alerts per key within
+ * `windowMs`, so a flapping kill switch or a trigger that fails on every event
+ * cannot flood the notifiers.
+ */
+export class AlertRateLimiter {
+  private readonly sent = new Map<string, number[]>();
+
+  constructor(
+    private readonly max: number = config.ALERT_RATE_LIMIT_MAX ?? 10,
+    private readonly windowMs: number = config.ALERT_RATE_LIMIT_WINDOW_MS ?? 60_000
+  ) {}
+
+  /** Record an alert for `key` and return true, or return false when over the limit. */
+  allow(key: string, now: number = Date.now()): boolean {
+    const recent = (this.sent.get(key) ?? []).filter((t) => t > now - this.windowMs);
+    if (recent.length >= this.max) {
+      this.sent.set(key, recent);
+      return false;
+    }
+    recent.push(now);
+    this.sent.set(key, recent);
+    return true;
+  }
+
+  reset(): void {
+    this.sent.clear();
+  }
+}
+
+/** Limiter shared by the operator event alerts below. */
+export const operatorAlertLimiter = new AlertRateLimiter();
+
+function emitRateLimited(event: AlertEvent, key: string): AlertEvent | null {
+  if (!operatorAlertLimiter.allow(key)) {
+    log.warn({ alert: event.type, ...event.details }, 'Alert suppressed by rate limit');
+    return null;
+  }
+  void emitAlert(event);
+  return event;
+}
+
+/** Raise an `agent_paused` alert when the kill switch halts the agent. */
+export function alertAgentPaused(reason?: string): AlertEvent | null {
+  const event = buildEvent(
+    'agent_paused',
+    'critical',
+    'Agent paused — value-moving tasks are halted',
+    reason ? { reason } : {}
+  );
+  return emitRateLimited(event, 'agent_paused');
+}
+
+/** Raise an `agent_resumed` alert when the kill switch is released. */
+export function alertAgentResumed(reason?: string): AlertEvent | null {
+  const event = buildEvent(
+    'agent_resumed',
+    'warning',
+    'Agent resumed — value-moving tasks are running again',
+    reason ? { reason } : {}
+  );
+  return emitRateLimited(event, 'agent_resumed');
+}
+
+/** Raise an `approval_pending` alert for a task held for human approval. */
+export function alertApprovalPending(details: {
+  approvalId: string;
+  taskType: string;
+  amount: string;
+  expiresAt: string;
+  /** Block-explorer link for the payment's destination account, when known. */
+  destinationUrl?: string;
+}): AlertEvent | null {
+  const event = buildEvent(
+    'approval_pending',
+    'warning',
+    `${details.taskType} of ${details.amount} is waiting for approval`,
+    details
+  );
+  return emitRateLimited(event, 'approval_pending');
+}
+
+/** Raise a `trigger_failed` alert when a fired trigger's task fails. */
+export function alertTriggerFailed(details: {
+  triggerId: string;
+  source: string;
+  taskType: string;
+  error: string;
+}): AlertEvent | null {
+  const event = buildEvent(
+    'trigger_failed',
+    'critical',
+    `Trigger ${details.triggerId} failed: ${details.error}`,
+    details
+  );
+  return emitRateLimited(event, `trigger_failed:${details.triggerId}`);
 }
 
 // ─── Process-wide monitors ───────────────────────────────────────────────────

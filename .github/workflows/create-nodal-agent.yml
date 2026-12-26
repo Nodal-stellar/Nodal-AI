@@ -1,0 +1,57 @@
+name: create-nodal-agent
+
+on:
+  pull_request:
+    paths: ['packages/create-nodal-agent/**', 'backend/**', '.github/workflows/create-nodal-agent.yml']
+  push:
+    branches: [main]
+    paths: ['packages/create-nodal-agent/**', 'backend/**', '.github/workflows/create-nodal-agent.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm test
+        working-directory: packages/create-nodal-agent
+
+  templates:
+    needs: unit
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        template: [x402-buyer, x402-seller-api, mcp-server, escrow-bot, telegram-approvals]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+
+      # Templates depend on nodal-ai; test them against this commit, not the registry.
+      - name: Pack nodal-ai from source
+        run: |
+          npm ci --ignore-scripts
+          npm run build:pkg
+          npm pack --pack-destination "$RUNNER_TEMP"
+          echo "NODAL_AI_SPEC=file:$(ls "$RUNNER_TEMP"/nodal-ai-*.tgz)" >> "$GITHUB_ENV"
+
+      - name: Generate project
+        working-directory: ${{ runner.temp }}
+        run: node "$GITHUB_WORKSPACE/packages/create-nodal-agent/bin/create-nodal-agent.mjs" app --template ${{ matrix.template }} --network testnet --yes
+
+      - name: Typecheck generated project
+        working-directory: ${{ runner.temp }}/app
+        run: npm run typecheck
+
+      - name: Smoke-run x402 seller and buyer end to end
+        if: matrix.template == 'x402-seller-api'
+        working-directory: ${{ runner.temp }}/app
+        run: |
+          npm start &
+          for i in $(seq 1 30); do curl -s -o /dev/null localhost:4021/premium && break; sleep 1; done
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:4021/premium)" = 402

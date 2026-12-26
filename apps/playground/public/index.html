@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Nodal AI Playground</title>
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="main.js"></script>
+  </head>
+  <body>
+    <main>
+      <h1>Nodal AI Playground</h1>
+      <p>
+        Type a goal, check the plan, approve it, and watch the payment land on Stellar
+        <strong>testnet</strong>. The accounts are throwaway and the XLM has no value.
+      </p>
+
+      <form id="goal-form">
+        <label for="goal">Goal</label>
+        <input id="goal" maxlength="300" required value="send 5 XLM to a friend" />
+        <button id="plan-button">Plan</button>
+      </form>
+
+      <section id="plan" hidden>
+        <h2>Plan</h2>
+        <ol id="steps"></ol>
+        <p id="source"></p>
+        <button id="approve">Approve and send</button>
+      </section>
+
+      <p id="status" role="status"></p>
+      <p><a id="explorer" hidden target="_blank" rel="noopener">View the transaction</a></p>
+    </main>
+  </body>
+</html>

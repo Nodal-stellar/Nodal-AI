@@ -1,0 +1,82 @@
+[
+  {
+    "feature": "Stellar payments (`stellar_payment`, path, batch)",
+    "status": "stable",
+    "notes": "Spending limit and mainnet cap enforced before submit."
+  },
+  {
+    "feature": "Soroban invoke / query",
+    "status": "stable",
+    "notes": "Every invocation is simulated before broadcast; `simulateOnly` for dry runs."
+  },
+  {
+    "feature": "x402 payments",
+    "status": "stable",
+    "notes": "Pays `payTo` directly via Horizon; no facilitator."
+  },
+  {
+    "feature": "Spending limits and kill switch",
+    "status": "stable",
+    "notes": "Per-asset reserve / commit / release in a rolling window."
+  },
+  {
+    "feature": "Approval decisions",
+    "status": "stable",
+    "notes": "Human-in-the-loop holds for value-moving tasks."
+  },
+  {
+    "feature": "Friendbot funding",
+    "status": "stable",
+    "notes": "Testnet and futurenet only."
+  },
+  {
+    "feature": "Remote signer backends",
+    "status": "beta",
+    "notes": "`local` is the default; Vault transit via `SIGNER_BACKEND`."
+  },
+  {
+    "feature": "Cross-border payments (SEP-31)",
+    "status": "beta",
+    "notes": "Depends on the receiving anchor's SEP-10/12/31/38 support."
+  },
+  {
+    "feature": "MPP Charge",
+    "status": "beta",
+    "notes": "Client side only; one on-chain SEP-41 transfer per request."
+  },
+  {
+    "feature": "Escrow contract",
+    "status": "beta",
+    "notes": "Exercised on testnet in the examples and E2E tests."
+  },
+  {
+    "feature": "MCP server",
+    "status": "experimental",
+    "notes": "Start on testnet with payments off."
+  },
+  {
+    "feature": "Triggers",
+    "status": "experimental",
+    "notes": "Library API; the trigger escrow walkthrough is testnet only."
+  },
+  {
+    "feature": "Natural-language planning",
+    "status": "experimental",
+    "notes": "Plans keep read-only steps only."
+  },
+  {
+    "feature": "On-chain policy account",
+    "status": "experimental",
+    "notes": "Prototype contract in `contracts/agent_policy/`."
+  },
+  {
+    "feature": "MPP Session",
+    "status": "simulated",
+    "notes": "No escrow is deployed and no funds move; refused on mainnet."
+  },
+  {
+    "feature": "Nano payments (`nano_payment`)",
+    "status": "simulated",
+    "notes": "Receipt hash is generated locally, not from a signed block; refused on mainnet."
+  }
+]

@@ -42,6 +42,8 @@ import { LedgerInfoTool, LedgerInfoInputSchema } from './LedgerInfoTool';
 import { NetworkStatusTool } from './NetworkStatusTool';
 import { OfferBookTool, OfferBookInputSchema } from './OfferBookTool';
 import { SorobanStorageTool, SorobanStorageInputSchema } from './SorobanStorageTool';
+import { ClaimableBalanceTool, ClaimableBalanceInputSchema } from './ClaimableBalanceTool';
+import { LendingTool, LendingInputSchema } from './LendingTool';
 
 /** Identity helper that lets TypeScript infer `I` from `inputSchema` per entry. */
 function defineTool<I, O>(tool: AgentTool<I, O>): AgentTool<I, O> {
@@ -86,13 +88,15 @@ export function createBuiltinTools(signer: Signer = createAgentSigner()): AgentT
   const networkStatusTool = new NetworkStatusTool();
   const offerBookTool = new OfferBookTool();
   const sorobanStorageTool = new SorobanStorageTool();
+  const claimableBalanceTool = new ClaimableBalanceTool(signer);
+  const lendingTool = new LendingTool(signer);
 
   return [
     defineTool({
       name: 'nano_payment',
       description:
         'Send a feeless Nano micro-payment. Amounts are raw units; pre-checks that the ' +
-        'recipient account is open unless skipPrecheck is set.',
+        'recipient account is open. Pre-check bypass is available only when enabled by an operator.',
       inputSchema: NanoPaymentInputSchema,
       valueMoving: true,
       execute: (input) => nanoPaymentTool.execute(input),
@@ -266,6 +270,15 @@ export function createBuiltinTools(signer: Signer = createAgentSigner()): AgentT
       execute: (input) => swapTool.execute(input),
     }),
     defineTool({
+      name: 'lend',
+      description:
+        'Supply to or withdraw from an allow-listed Blend lending pool, or rebalance back to ' +
+        'a spending floor. Disabled unless LENDING_ENABLED=true; see docs/guide/lending.md.',
+      inputSchema: LendingInputSchema,
+      valueMoving: true,
+      execute: (input, ctx) => lendingTool.execute(input, ctx.assertWithinSpendingLimit),
+    }),
+    defineTool({
       name: 'account_history',
       description: 'Fetch paginated payment history for a Stellar account.',
       inputSchema: AccountHistoryInputSchema,
@@ -340,6 +353,29 @@ export function createBuiltinTools(signer: Signer = createAgentSigner()): AgentT
       inputSchema: SorobanStorageInputSchema,
       valueMoving: false,
       execute: (input) => sorobanStorageTool.execute(input),
+    }),
+    defineTool({
+      name: 'claimable_balance',
+      description:
+        'Create a Stellar claimable balance for one or more claimants, or claim one the ' +
+        'agent is entitled to. Spending limit enforced on create.',
+      inputSchema: ClaimableBalanceInputSchema,
+      valueMoving: true,
+      execute: async (input, ctx) => {
+        if (input.action === 'create') {
+          ctx.assertWithinSpendingLimit(input.amount);
+        }
+        return claimableBalanceTool.execute(input);
+      },
+    }),
+    defineTool({
+      name: 'payment_request',
+      description:
+        'Generate a SEP-7 web+stellar:pay URI and SVG/PNG QR code so a human can pay the agent. ' +
+        'Incoming payments automatically mark matching requests as paid.',
+      inputSchema: PaymentRequestInputSchema,
+      valueMoving: false,
+      execute: (input) => paymentRequestTool.execute(input),
     }),
   ];
 }

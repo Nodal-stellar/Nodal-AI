@@ -10,7 +10,6 @@
  *   - The spending limit is enforced here before delegating to tools.
  */
 
-// Updated imports
 import { EventEmitter } from 'events';
 import { createHash, randomUUID } from 'crypto';
 import { rpc } from '@stellar/stellar-sdk';
@@ -19,15 +18,22 @@ import { logger } from './utils/logger';
 import {
   saveResult,
   appendAuditEntry,
+  recordAuditDecision,
   type AuditEntry,
   savePendingApproval,
   getPendingApproval,
   listPendingApprovals,
   decideApproval,
   expirePendingApprovals,
-  getIdempotencyResult,
+  saveAgentState,
+  loadAgentState,
+  recordApprovalVote,
+  getApprovalVotes,
+  claimIdempotencyKey,
+  releaseIdempotencyKey,
   saveIdempotencyResult,
   pruneIdempotencyKeys,
+  saveReceipt,
   PendingApproval,
 } from './persistence';
 import {
@@ -65,13 +71,14 @@ import { SorobanEventIndexerTool } from './tools/SorobanEventIndexerTool';
 import { StellarIdentityTool } from './tools/StellarIdentityTool';
 import { FriendBotTool } from './tools/FriendBotTool';
 import { NanoPaymentTool } from './tools/NanoPaymentTool';
+import { ClaimableBalanceTool, type ClaimableBalanceInput } from './tools/ClaimableBalanceTool';
 import { listen as listenContractEvents } from './tools/ContractEventListener';
 import {
   watchContractStorage,
   ContractStorageWatcherOptions,
   StorageChangeEvent,
 } from './tools/ContractStorageWatcherTool';
-import { X402FetchClient, type X402FetchResult } from './x402/client';
+import { X402FetchClient, type X402FetchOptions, X402FetchResult } from './x402/client';
 import type { AgentTool, ToolContext } from './tools/AgentTool';
 import { createBuiltinTools } from './tools/builtin';
 import { queueDepth, recordTask } from './metrics';
@@ -82,11 +89,14 @@ import * as rpcClient from './rpc_client';
 import { createLogger, generateCorrelationId } from './utils/logger';
 import { spendingTracker, assetKey } from './spending_tracker';
 import { toStroops, tryToStroops, stroopsToString, STROOPS_PER_UNIT } from './utils/amount';
-import { failureAlerts } from './alerts';
+import { alertApprovalPending, failureAlerts } from './alerts';
+import { explorerAccountUrl, explorerLinksFor } from './explorer';
 import { dispatchWebhook } from './webhook';
 import { createAgentSigner, Signer } from './signer';
-import { isPaused } from './kill_switch';
+import { isPaused, isAgentPaused } from './kill_switch';
 import { taskContext, type AgentEvents } from './events';
+import { createSignedReceipt } from './receipts';
+import type { MultiAgentTreasury } from './policy_account';
 
 // Re-exported so existing importers (`server.ts`, tests) keep working after the
 // singleton moved to spending_tracker.ts.
@@ -108,6 +118,7 @@ export function _resetSpendingTrackerForTests(): void {
 interface TaskSpend {
   amount: string;
   assetKey: string;
+  category?: string;
 }
 
 /** Canonical asset key for a `{ code, issuer }` payload object (path payments, DEX offers). */
@@ -186,6 +197,15 @@ function taskSpends(task: AgentTask): TaskSpend[] {
       // Only guard non-zero amounts (delete action sets amount to "0")
       return p.amount && p.amount !== '0' ? one(p.amount, assetObjectKey(p.selling)) : [];
 
+    case 'cross_border_payment':
+      return one(p.amount, assetFieldsKey(p.assetCode, p.assetIssuer, 'XLM'));
+
+    case 'claimable_balance':
+      // Only creating a balance moves value; claiming one has no amount to guard.
+      return p.action === 'create'
+        ? one(p.amount, assetFieldsKey(p.assetCode, p.assetIssuer, 'XLM'))
+        : [];
+
     default:
       return [];
   }
@@ -208,7 +228,11 @@ function taskSpends(task: AgentTask): TaskSpend[] {
  *   AGENT_SPENDING_LIMIT or the mainnet safety cap, or if the cumulative
  *   reserved+committed total would exceed the limit.
  */
-function reserveSpendingLimit(spend: TaskSpend): string {
+function reserveSpendingLimit(
+  spend: TaskSpend,
+  tracker: SpendingTracker = spendingTracker,
+  agentId?: string
+): string {
   const stroops = toStroops(spend.amount);
 
   // Layer 1: single-payment cap. With per-asset limits configured (#733) the
@@ -232,19 +256,32 @@ function reserveSpendingLimit(spend: TaskSpend): string {
 
   // Layer 3: reserve against rolling-window cumulative limit (issue #729)
   // Returns a reservationId — caller must commit() on success or release() on failure.
-  return spendingTracker.reserve(spend.amount, spend.assetKey);
+  return tracker.reserve(spend.amount, spend.assetKey, spend.category, agentId);
 }
 
 /**
  * Reserve every spend of `task`. All-or-nothing: if one reservation is
  * refused, the ones already taken are released before the error propagates.
  */
-function reserveTaskSpends(task: AgentTask): string[] {
+function reserveTaskSpends(
+  task: AgentTask,
+  tracker: SpendingTracker = spendingTracker,
+  agentId?: string
+): string[] {
   const ids: string[] = [];
+  const effectiveAgentId = task.agentId ?? agentId;
   try {
-    for (const spend of taskSpends(task)) ids.push(reserveSpendingLimit(spend));
+    for (const spend of taskSpends(task)) {
+      ids.push(
+        reserveSpendingLimit(
+          task.category ? { ...spend, category: task.category } : spend,
+          tracker,
+          effectiveAgentId
+        )
+      );
+    }
   } catch (err) {
-    for (const id of ids) spendingTracker.release(id);
+    for (const id of ids) tracker.release(id);
     throw err;
   }
   return ids;
@@ -295,18 +332,78 @@ function assertDestinationsAllowed(task: AgentTask): void {
  * APPROVAL_THRESHOLD (#736): `sendAmount` for path payments, the sum of every
  * payment for batches, and `amount` otherwise. `null` when the task carries no
  * amount.
+ *
+ * Display/record purposes only — the approval-threshold *decision* is made by
+ * {@link findExceededApprovalThreshold}, which compares per-asset in BigInt
+ * stroops (#953) rather than this function's pooled, float-summed amount.
  */
 function taskAmount(task: AgentTask): string | null {
   const p = (task.payload ?? {}) as Record<string, unknown>;
   if (task.type === 'batch_payment' && Array.isArray(p.payments)) {
-    const total = p.payments.reduce((sum: number, pay: unknown) => {
-      const amt = parseFloat((pay as Record<string, unknown>)?.amount as string);
-      return sum + (isNaN(amt) ? 0 : amt);
-    }, 0);
-    return String(total);
+    let totalStroops = 0n;
+    for (const pay of p.payments) {
+      const amtStr = (pay as Record<string, unknown>)?.amount;
+      if (typeof amtStr === 'string') {
+        const s = tryToStroops(amtStr);
+        if (s !== null) totalStroops += s;
+      }
+    }
+    return stroopsToString(totalStroops);
   }
   const amount = task.type === 'path_payment' ? p.sendAmount : p.amount;
   return typeof amount === 'string' ? amount : null;
+}
+
+/**
+ * The approval threshold that applies to `assetKey`: the per-asset entry in
+ * APPROVAL_THRESHOLDS_MAP (#953) when listed, else the global
+ * APPROVAL_THRESHOLD. `undefined` when neither is configured for this asset.
+ */
+function approvalThresholdFor(assetKey: string): string | undefined {
+  return config.APPROVAL_THRESHOLDS_MAP.get(assetKey) ?? config.APPROVAL_THRESHOLD;
+}
+
+/** Which spend, if any, of `task` exceeds its applicable approval threshold. */
+interface ExceededApprovalThreshold {
+  assetKey: string;
+  amount: string;
+  threshold: string;
+}
+
+/**
+ * Finds the first spend of `task` that exceeds its applicable approval
+ * threshold (#953), comparing in exact BigInt stroops per asset — never with
+ * a float parse, and never pooling two different assets' amounts into one
+ * global number the way the old `taskAmount()`-based check did.
+ *
+ * Task types `taskSpends()` doesn't itemize by asset (i.e. it returns no
+ * entries for them) fall back to comparing `taskAmount()` against the global
+ * APPROVAL_THRESHOLD only, preserving their previous (asset-blind) coverage.
+ */
+function findExceededApprovalThreshold(task: AgentTask): ExceededApprovalThreshold | null {
+  const spends = taskSpends(task);
+  if (spends.length > 0) {
+    for (const spend of spends) {
+      const threshold = approvalThresholdFor(spend.assetKey);
+      if (threshold === undefined) continue;
+      const stroops = tryToStroops(spend.amount);
+      if (stroops !== null && stroops > toStroops(threshold)) {
+        return { assetKey: spend.assetKey, amount: spend.amount, threshold };
+      }
+    }
+    return null;
+  }
+
+  const amount = taskAmount(task);
+  const threshold = config.APPROVAL_THRESHOLD;
+  if (amount === null || threshold === undefined) return null;
+  const stroops = tryToStroops(amount);
+  if (stroops !== null && stroops > toStroops(threshold)) {
+    // This task type isn't itemized by taskSpends(), so there's no specific
+    // asset to name — the comparison above is already asset-blind for it.
+    return { assetKey: '(unspecified asset)', amount, threshold };
+  }
+  return null;
 }
 
 // ─── Task types ───────────────────────────────────────────────────────────────
@@ -343,7 +440,9 @@ export type BuiltinTaskType =
   | 'ledger_info'
   | 'network_status'
   | 'offer_book'
-  | 'soroban_storage';
+  | 'soroban_storage'
+  | 'claimable_balance'
+  | 'payment_request';
 
 /**
  * Any task type `run()` accepts: a built-in one, or the name of a tool added
@@ -368,6 +467,15 @@ export interface AgentTask {
    * Keys expire after 24 hours.
    */
   idempotencyKey?: string;
+  /**
+   * Hold this value-moving task for human approval regardless of
+   * APPROVAL_THRESHOLD (used by the MCP server's `approve` payment mode, #917).
+   */
+  requireApproval?: boolean;
+  /** Optional spend category tag for per-category budgets and exports (#1149, #1148). */
+  category?: string;
+  /** Optional agent identity for multi-agent treasury attribution (#1154). */
+  agentId?: string;
 }
 
 /**
@@ -475,7 +583,6 @@ export type TaskPayloadMap = {
     amountRaw: string;
     senderAccount?: string;
     senderSeed?: string;
-    rpcUrl?: string;
     skipPrecheck?: boolean;
   };
   soroban_query: { contractId: string; key: string };
@@ -484,6 +591,19 @@ export type TaskPayloadMap = {
   offer_book: { base: string; counter: string; limit?: number };
   soroban_storage: { contractId: string; key: string };
   transaction_build: { operations: unknown[]; fee?: string };
+  claimable_balance: ClaimableBalanceInput;
+  payment_request: {
+    destination?: string;
+    amount?: string;
+    assetCode?: string;
+    assetIssuer?: string;
+    memo?: string;
+    memoType?: 'MEMO_TEXT' | 'MEMO_ID' | 'MEMO_HASH' | 'MEMO_RETURN';
+    callback?: string;
+    msg?: string;
+    networkPassphrase?: string;
+    expiresInSec?: number;
+  };
 };
 
 /**
@@ -533,6 +653,21 @@ export type TaskResultMap = {
   offer_book: { bids: unknown[]; asks: unknown[] };
   soroban_storage: { value: unknown };
   transaction_build: { envelopeXdr: string };
+  claimable_balance: { txHash: string; ledger: number };
+  payment_request: {
+    id: string;
+    uri: string;
+    destination: string;
+    amount?: string;
+    assetCode: string;
+    assetIssuer?: string;
+    memo: string;
+    memoType: string;
+    callback?: string;
+    status: 'pending' | 'paid' | 'expired';
+    qrSvg: string;
+    qrPngDataUrl: string;
+  };
 };
 
 export interface AgentResultData {
@@ -557,6 +692,8 @@ export interface AgentResult {
    * (e.g., InsufficientFunds, NetworkTimeout) without string matching.
    */
   errorType?: string;
+  /** Suggested HTTP status for API layers (e.g. 409 for IdempotencyInProgress). */
+  statusCode?: number;
   /**
    * Correlation ID that ties every log line, persisted result, and webhook
    * dispatch for a single task execution together. Generated at dispatch time
@@ -565,6 +702,10 @@ export interface AgentResult {
   correlationId?: string;
   /** Wall-clock time in milliseconds spent executing the task (from dispatch to completion/failure). */
   durationMs?: number;
+  /** Block-explorer link for `data.txHash` on the configured network (absent on futurenet). */
+  explorerUrl?: string;
+  /** Block-explorer links for `data.txHashes` (batch payments), in order. */
+  explorerUrls?: string[];
   /**
    * Zero-based position of the task within the {@link PayFiAgent.runSequence}
    * call that produced this result. Because `runSequence` stops at the first
@@ -575,7 +716,22 @@ export interface AgentResult {
    * Absent on results from {@link PayFiAgent.run}, which has no sequence.
    */
   sequenceIndex?: number;
+  /** Signed payment receipt identifier for settled payments (#1147). */
+  receiptId?: string;
+  /** Relative URL to download the signed receipt JSON (#1147). */
+  receiptUrl?: string;
+  /** Relative URL to download the signed receipt PDF (#1147). */
+  receiptPdfUrl?: string;
+  /** Agent identity when executed under multi-agent treasury mode (#1154). */
+  agentId?: string;
 }
+
+/**
+ * Tasks that are ALWAYS held for human approval, whatever the thresholds say
+ * and whoever submits them (chat, planner, MCP, API). They change the agent's
+ * own safety rules, so they must never apply on their own.
+ */
+export const ALWAYS_APPROVAL_TASK_TYPES: ReadonlySet<TaskType> = new Set<TaskType>(['policy_change']);
 
 /**
  * Tasks that sign and submit a transaction from the agent account. These are
@@ -583,24 +739,46 @@ export interface AgentResult {
  * keeps working.
  */
 export const VALUE_MOVING_TASK_TYPES: ReadonlySet<TaskType> = new Set<TaskType>([
-  'stellar_payment',
-  'soroban_invoke',
-  'x402_respond',
+  // These sign and submit from the agent account without moving an amount, so
+  // the registry does not flag them `valueMoving`, but they must stop too.
   'change_trust',
-  'multisig_payment',
-  'batch_payment',
-  'path_payment',
   'fee_bump',
-  'dex_offer',
-  'liquidity_pool',
   'data_entry',
   'sequence_number',
-  'sponsored_account',
   'soroban_deploy',
-  'swap',
   'set_options',
-  'cross_border_payment',
+  // Everything that moves funds is derived from the builtin tool registry's `valueMoving` flag (#949) so the
+  // set cannot drift from the tool definitions. The tools are only inspected
+  // here, never executed, so a placeholder signer is sufficient.
+  ...createBuiltinTools(createAgentSigner())
+    .filter((tool) => tool.valueMoving)
+    .map((tool) => tool.name as TaskType),
 ]);
+
+/**
+ * Error types that are transient: the idempotency key is released rather than
+ * cached so a retry with the same key re-executes (#950). Everything else
+ * (validation, policy, insufficient funds / op_underfunded, contract and tx
+ * failures) is definitive and cached.
+ */
+const RETRYABLE_ERROR_TYPES: ReadonlySet<string> = new Set<string>([
+  ErrorType.NetworkTimeout,
+  ErrorType.RateLimitError,
+  ErrorType.SimulationBudgetExceeded,
+  ErrorType.AgentPaused,
+  ErrorType.PendingApproval,
+  ErrorType.AgentShuttingDown,
+  ErrorType.IdempotencyInProgress,
+  ErrorType.UnknownError,
+]);
+
+/** True when a failed result is transient and must not be cached under its idempotency key. */
+export function isRetryableFailure(result: AgentResult): boolean {
+  if (result.success) return false;
+  // No errorType (e.g. capacity rejection) means nothing definitive happened.
+  if (!result.errorType) return true;
+  return RETRYABLE_ERROR_TYPES.has(result.errorType);
+}
 
 // ─── Middleware types ─────────────────────────────────────────────────────────────
 
@@ -674,8 +852,8 @@ function sanitizePayload(payload: unknown): unknown {
 
 // ─── Audit log ────────────────────────────────────────────────────────────────
 
-function optionalString(value: unknown): string | null {
-  return typeof value === 'string' && value.length > 0 ? value : null;
+function optionalString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
 /**
@@ -688,7 +866,8 @@ function buildAuditEntry(
   task: AgentTask,
   data: unknown,
   correlationId: string,
-  ts: string
+  ts: string,
+  extra?: { approvalId?: string; agentId?: string }
 ): AuditEntry | null {
   if (task.type === 'friendbot' || data === null || typeof data !== 'object') return null;
   const d = data as Record<string, unknown>;
@@ -700,6 +879,16 @@ function buildAuditEntry(
   const assetCode = optionalString(p.assetCode);
   const assetIssuer = optionalString(p.assetIssuer);
 
+  const detailObj: Record<string, string> = {};
+  if (task.category) detailObj.category = task.category;
+  const memo = optionalString(p.memo);
+  if (memo) detailObj.memo = memo;
+  const fiatValue = optionalString(p.fiatValue ?? d.fiatValue);
+  if (fiatValue) detailObj.fiatValue = fiatValue;
+  if (extra?.approvalId) detailObj.approvalId = extra.approvalId;
+  const effectiveAgentId = task.agentId ?? extra?.agentId;
+  if (effectiveAgentId) detailObj.agentId = effectiveAgentId;
+
   return {
     ts,
     correlationId,
@@ -709,12 +898,27 @@ function buildAuditEntry(
     destination: optionalString(p.destination ?? p.payTo),
     asset: assetCode ? (assetIssuer ? `${assetCode}:${assetIssuer}` : assetCode) : null,
     amount: optionalString(p.amount),
+    ...(Object.keys(detailObj).length > 0 ? { detail: JSON.stringify(detailObj) } : {}),
   };
 }
 
 // ─── Agent ────────────────────────────────────────────────────────────────────
 
+export interface PayFiAgentOptions {
+  /** Agent identity when sharing a multi-agent treasury (#1154). */
+  agentId?: string;
+  /** Shared multi-agent treasury coordinating envelopes and kill switches (#1154). */
+  treasury?: MultiAgentTreasury;
+  /** Custom signer override (defaults to `createAgentSigner()`). */
+  signer?: Signer;
+  /** Custom spending tracker override (defaults to `treasury.tracker` or singleton). */
+  tracker?: SpendingTracker;
+}
+
 export class PayFiAgent extends EventEmitter<AgentEvents> {
+  readonly agentId?: string;
+  readonly treasury?: MultiAgentTreasury;
+  private readonly tracker: SpendingTracker;
   private readonly signer: Signer;
   private paymentTool: StellarPaymentTool;
   private sorobanTool: SorobanInvokeTool;
@@ -722,6 +926,10 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
   private x402Tool: X402PaymentTool;
   /** x402 v2 fetch client — created lazily on first fetchPaid() call. */
   private _x402FetchClient: X402FetchClient | null = null;
+  /** Guards consulted before every x402 payment (service catalog, price-spike, ...). */
+  protected readonly x402Guards: X402Guard[] = [];
+  /** Why a task is being held (payee trust, ...); shown with its approval. */
+  private readonly holdReasons = new WeakMap<AgentTask, string[]>();
   private accountInfoTool: AccountInfoTool;
   private trustlineTool: TrustlineTool;
   private multiSigTool: MultiSigPaymentTool;
@@ -744,6 +952,7 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
   private stellarIdentityTool: StellarIdentityTool;
   private friendBotTool: FriendBotTool;
   private nanoPaymentTool: NanoPaymentTool;
+  private claimableBalanceTool: ClaimableBalanceTool;
 
   private activeTasks = 0;
   private isDraining = false;
@@ -765,6 +974,8 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
 
   // Tasks re-dispatched by approve() — they skip the approval gate (#736).
   private readonly approvedTasks = new WeakSet<AgentTask>();
+  // Maps an approved task back to its approvalId for receipts and audit logs (#1147).
+  private readonly approvedTaskIds = new WeakMap<AgentTask, string>();
   // Spending reservations held by each pending approval, released on decision/expiry.
   private readonly approvalReservations = new Map<string, string[]>();
   // Tool registry (#746) — the catalog getTools() exposes, and the dispatch
@@ -772,12 +983,16 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private readonly tools = new Map<TaskType, AgentTool<any, any>>();
 
-  constructor() {
+  constructor(options?: PayFiAgentOptions) {
     super();
+
+    this.agentId = options?.agentId;
+    this.treasury = options?.treasury;
+    this.tracker = options?.tracker ?? options?.treasury?.tracker ?? spendingTracker;
 
     // Tools receive the agent-owned Signer, never the secret key itself, so the
     // raw secret is not copied into every tool instance.
-    this.signer = createAgentSigner();
+    this.signer = options?.signer ?? createAgentSigner();
     this.paymentTool = new StellarPaymentTool(this.signer);
     this.sorobanTool = new SorobanInvokeTool(this.signer);
     this.sorobanQueryTool = new SorobanQueryTool(this.signer);
@@ -804,9 +1019,28 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
     this.stellarIdentityTool = new StellarIdentityTool(this.signer);
     this.friendBotTool = new FriendBotTool();
     this.nanoPaymentTool = new NanoPaymentTool();
+    this.claimableBalanceTool = new ClaimableBalanceTool(this.signer);
 
     for (const tool of createBuiltinTools(this.signer)) {
       this.registerTool(tool);
+    }
+    // Runs held x402 payments after approval, and x402 fetches asked for directly.
+    this.registerTool(new X402FetchTool(() => this.getX402Client()));
+    // Price-spike guard (#1157): hold a quote far above what the route usually charges.
+    this.x402Guards.push(new PriceSpikeGuard());
+
+    // Third-party nodal-tool-* plugins (allow-listed; see tools/plugins.ts). A
+    // value-moving plugin joins the set the approval gate uses.
+    for (const { packageName, tool } of loadPlugins(process.env, (name, err) =>
+      logger.error({ plugin: name, error: err.message }, 'Plugin not loaded')
+    )) {
+      try {
+        this.registerTool(tool);
+        if (tool.valueMoving) (VALUE_MOVING_TASK_TYPES as Set<TaskType>).add(tool.name);
+        logger.info({ plugin: packageName, tool: tool.name }, 'Plugin loaded');
+      } catch (err) {
+        logger.error({ plugin: packageName, error: (err as Error).message }, 'Plugin not loaded');
+      }
     }
 
     // ── Register event listeners — every registration is mirrored in destroy() ──
@@ -846,8 +1080,12 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
   /**
    * Start polling the Horizon payment stream for incoming x402 challenges.
    * Calls onChallenge for each payment whose memo starts with "x402:".
+   * The callback receives both the parsed challenge and the raw Horizon payment object.
    */
-  startListening(resourceUrl: string, onChallenge: (challenge: X402Challenge) => void): void {
+  startListening(
+    resourceUrl: string,
+    onChallenge: (challenge: X402Challenge, rawPayment: any) => void,
+  ): void {
     if (this._streamStop) return; // already listening
 
     const closeStream = horizonServer
@@ -860,7 +1098,7 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
           try {
             const raw: unknown = JSON.parse(Buffer.from(memo.slice(5), 'base64').toString('utf8'));
             const challenge: X402Challenge = X402ChallengeSchema.parse(raw);
-            onChallenge(challenge);
+            onChallenge(challenge, payment);
           } catch (err) {
             // Malformed or schema-invalid memo — log and drop rather than
             // forwarding to onChallenge (or letting Zod's error surface
@@ -977,14 +1215,19 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
    * @param init - Optional `RequestInit` forwarded to both probe and paid requests.
    * @returns Response and optional `SettleResponse` from the PAYMENT-RESPONSE header.
    */
-  async fetchPaid(url: string | URL, init?: RequestInit): Promise<X402FetchResult> {
+  async fetchPaid(
+    url: string | URL,
+    init?: RequestInit,
+    category?: string
+  ): Promise<X402FetchResult> {
     if (!this._x402FetchClient) {
-      this._x402FetchClient = new X402FetchClient(this.signer);
+      this._x402FetchClient = new X402FetchClient(this.signer, { guards: this.x402Guards });
     }
-    return this._x402FetchClient.fetch(url, init);
+    return this._x402FetchClient.fetch(url, init, category);
   }
 
   /**
+   * Release every listener and stream this agent holds.
    *
    * Must be called by the lifecycle manager when an agent instance is
    * decommissioned or stopped. Failure to call destroy() prevents the garbage
@@ -1009,6 +1252,7 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
     logger.info('Agent destroyed — all event listeners removed');
   }
 
+  /** Stop accepting tasks and settle every queued one as shutting down. */
   drain(): void {
     this.isDraining = true;
     // Queued tasks have not started, so settle them now rather than letting
@@ -1072,21 +1316,25 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
   // ─── Human-in-the-loop approvals (#736) ───────────────────────────────────
 
   /**
-   * Hold a task above APPROVAL_THRESHOLD as `pending_approval` instead of
-   * executing it. Its amount is reserved against the spending window straight
-   * away, so a pile of pending approvals cannot together exceed the limit, and
-   * a notification webhook is sent.
+   * Hold a task above APPROVAL_THRESHOLD (or any task with `requireApproval`)
+   * as `pending_approval` instead of executing it. Its amount is reserved
+   * against the spending window straight away, so a pile of pending approvals
+   * cannot together exceed the limit, and a notification webhook is sent.
    *
    * @returns the pending result, or null when the task does not need approval.
    */
   private holdForApproval(task: AgentTask, correlationId: string): AgentResult | null {
-    if (config.APPROVAL_THRESHOLD === undefined) return null;
-    const amount = taskAmount(task);
-    if (amount === null || !(parseFloat(amount) > parseFloat(config.APPROVAL_THRESHOLD))) {
-      return null;
+    let amount = taskAmount(task);
+    let exceeded: ExceededApprovalThreshold | null = null;
+    if (task.requireApproval || this.holdReasons.has(task)) {
+      amount = amount ?? '0';
+    } else {
+      exceeded = findExceededApprovalThreshold(task);
+      if (exceeded === null) return null;
+      amount = exceeded.amount;
     }
 
-    const reservationIds = reserveTaskSpends(task);
+    const reservationIds = reserveTaskSpends(task, this.tracker, this.agentId);
     const createdAt = Date.now();
     const approval = {
       id: randomUUID(),
@@ -1099,8 +1347,11 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
     };
     try {
       savePendingApproval(approval);
+      saveAgentState(`approval_reservations:${approval.id}`, JSON.stringify(reservationIds));
+      const reasons = this.holdReasons.get(task);
+      if (reasons) saveAgentState(`approval_reasons:${approval.id}`, JSON.stringify(reasons));
     } catch (err) {
-      for (const reservationId of reservationIds) spendingTracker.release(reservationId);
+      for (const reservationId of reservationIds) this.tracker.release(reservationId);
       throw err;
     }
     this.approvalReservations.set(approval.id, reservationIds);
@@ -1118,19 +1369,60 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
         approvalId: approval.id,
         expiresAt: new Date(approval.expiresAt).toISOString(),
       },
-      error: `Amount ${amount} exceeds APPROVAL_THRESHOLD of ${config.APPROVAL_THRESHOLD} — awaiting approval`,
+      error: this.holdReasons.has(task)
+        ? `${task.type} held for approval: ${this.holdReasons.get(task)!.join(' | ')}`
+        : task.requireApproval
+        ? `${task.type} requires human approval — awaiting approval`
+        : `Amount ${exceeded!.amount} (${exceeded!.assetKey}) exceeds its approval threshold of ${exceeded!.threshold} — awaiting approval`,
       errorType: ErrorType.PendingApproval,
       correlationId,
     };
     void dispatchWebhook(result);
+    const p = (task.payload ?? {}) as Record<string, unknown>;
+    const destination = p.destination ?? p.payTo;
+    const destinationUrl =
+      typeof destination === 'string'
+        ? explorerAccountUrl(config.STELLAR_NETWORK, destination)
+        : null;
+    alertApprovalPending({
+      approvalId: approval.id,
+      taskType: task.type,
+      amount,
+      expiresAt: new Date(approval.expiresAt).toISOString(),
+      ...(destinationUrl ? { destinationUrl } : {}),
+    });
+    // Interactive Approve/Deny in Telegram / Slack / Discord, when configured.
+    // Not rate limited like the alert above: every hold must reach an approver.
+    void notifyApprovalChannels({
+      ...approval,
+      correlationId: approval.correlationId ?? null,
+      status: 'pending_approval',
+      decidedAt: null,
+      decidedBy: null,
+    });
     return result;
   }
 
   private releaseApprovalReservation(id: string): void {
-    const reservationIds = this.approvalReservations.get(id);
+    let reservationIds = this.approvalReservations.get(id);
+    if (reservationIds === undefined) {
+      try {
+        const stored = loadAgentState(`approval_reservations:${id}`);
+        if (stored) {
+          reservationIds = JSON.parse(stored) as string[];
+        }
+      } catch {
+        // ignore
+      }
+    }
     if (reservationIds === undefined) return;
     this.approvalReservations.delete(id);
-    for (const reservationId of reservationIds) spendingTracker.release(reservationId);
+    try {
+      saveAgentState(`approval_reservations:${id}`, '');
+    } catch {
+      // ignore
+    }
+    for (const reservationId of reservationIds) this.tracker.release(reservationId);
   }
 
   /** Expire every pending approval past its deadline and release its reservation. */
@@ -1141,26 +1433,86 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
     }
   }
 
-  /** Approvals still waiting for a decision. */
-  listApprovals(): PendingApproval[] {
+  /** Approvals still waiting for a decision, each with its approve votes so far (#954). */
+  listApprovals(): Array<PendingApproval & { votes: string[]; reasons?: string[] }> {
     this.expireApprovals();
-    return listPendingApprovals();
+    return listPendingApprovals().map((approval) => {
+      const stored = loadAgentState(`approval_reasons:${approval.id}`);
+      return {
+        ...approval,
+        votes: getApprovalVotes(approval.id),
+        ...(stored ? { reasons: JSON.parse(stored) as string[] } : {}),
+      };
+    });
   }
 
   /**
-   * Approve a pending task and execute it. Only the call that moves the
-   * approval out of `pending_approval` executes the task, so approving twice
-   * runs it once; later calls just return the approval's current state.
+   * True when `approval`'s amount requires APPROVAL_MIN_APPROVERS distinct
+   * approvers before it executes (#954), rather than just one.
+   */
+  private needsMultipleApprovers(approval: PendingApproval): boolean {
+    const threshold = config.APPROVAL_MULTI_APPROVER_THRESHOLD;
+    if (threshold === undefined) return false;
+    const stroops = tryToStroops(approval.amount);
+    return stroops !== null && stroops > toStroops(threshold);
+  }
+
+  /**
+   * Approve a pending task and execute it (#954: attributed to `approver`,
+   * "admin" when omitted — the shared ADMIN_API_TOKEN). Only the call that
+   * moves the approval out of `pending_approval` executes the task, so
+   * approving twice runs it once; later calls just return the current state.
+   *
+   * Above APPROVAL_MULTI_APPROVER_THRESHOLD, this records `approver`'s vote
+   * instead of deciding immediately, and only executes once
+   * APPROVAL_MIN_APPROVERS distinct approvers have voted; `votes` on the
+   * returned approval shows who has voted so far.
    *
    * @returns null when no approval has this id.
    */
-  async approve(id: string): Promise<{ approval: PendingApproval; result?: AgentResult } | null> {
+  async approve(
+    id: string,
+    approver: string | null = null
+  ): Promise<{ approval: PendingApproval & { votes?: string[] }; result?: AgentResult } | null> {
     this.expireApprovals();
     const approval = getPendingApproval(id);
     if (!approval) return null;
-    if (!decideApproval(id, 'approved')) return { approval };
+    const decidedBy = approver ?? 'admin';
 
-    log.warn({ approvalId: id, taskType: approval.taskType }, 'Pending approval approved');
+    // A policy change can name the one approver allowed to approve it (#1169).
+    if (approval.taskType === 'policy_change') {
+      const required = (approval.payload as { approver?: unknown } | null)?.approver;
+      if (typeof required === 'string' && required !== decidedBy) {
+        throw new PolicyViolationError(`This policy change can only be approved by "${required}"`);
+      }
+    }
+
+    if (this.needsMultipleApprovers(approval)) {
+      const voteCount = recordApprovalVote(id, decidedBy);
+      const votes = getApprovalVotes(id);
+      if (voteCount < config.APPROVAL_MIN_APPROVERS) {
+        log.warn(
+          { approvalId: id, votes, required: config.APPROVAL_MIN_APPROVERS },
+          'Approval vote recorded; awaiting more approvers'
+        );
+        return { approval: { ...(getPendingApproval(id) ?? approval), votes } };
+      }
+    }
+
+    if (!decideApproval(id, 'approved', Date.now(), decidedBy)) {
+      return { approval: getPendingApproval(id) ?? approval };
+    }
+    recordAuditDecision('approval_decided', decidedBy, {
+      taskType: approval.taskType,
+      ...(approval.correlationId ? { correlationId: approval.correlationId } : {}),
+      amount: approval.amount,
+      detail: JSON.stringify({ approvalId: id, decision: 'approved' }),
+    });
+
+    log.warn(
+      { approvalId: id, taskType: approval.taskType, decidedBy },
+      'Pending approval approved'
+    );
     // The task reserves its own amount when it runs.
     this.releaseApprovalReservation(id);
     const task: AgentTask = {
@@ -1169,21 +1521,32 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
       ...(approval.correlationId ? { correlationId: approval.correlationId } : {}),
     };
     this.approvedTasks.add(task);
+    this.approvedTaskIds.set(task, id);
     const result = await this.run(task);
     return { approval: getPendingApproval(id) ?? approval, result };
   }
 
   /**
-   * Deny a pending task and release its spending reservation.
+   * Deny a pending task and release its spending reservation (#954:
+   * attributed to `approver`, "admin" when omitted). Any single approver may
+   * deny regardless of APPROVAL_MIN_APPROVERS — consensus is required only
+   * to move money, not to block it.
    *
    * @returns null when no approval has this id.
    */
-  deny(id: string): PendingApproval | null {
+  deny(id: string, approver: string | null = null): PendingApproval | null {
     this.expireApprovals();
     if (!getPendingApproval(id)) return null;
-    if (decideApproval(id, 'denied')) {
+    const pending = getPendingApproval(id);
+    if (decideApproval(id, 'denied', Date.now(), approver ?? 'admin')) {
       this.releaseApprovalReservation(id);
-      log.warn({ approvalId: id }, 'Pending approval denied');
+      recordAuditDecision('approval_decided', approver ?? 'admin', {
+        taskType: pending?.taskType ?? 'unknown',
+        ...(pending?.correlationId ? { correlationId: pending.correlationId } : {}),
+        ...(pending ? { amount: pending.amount } : {}),
+        detail: JSON.stringify({ approvalId: id, decision: 'denied' }),
+      });
+      log.warn({ approvalId: id, deniedBy: approver ?? 'admin' }, 'Pending approval denied');
     }
     return getPendingApproval(id) ?? null;
   }
@@ -1261,27 +1624,62 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
       return this.shuttingDownResult(task, correlationId);
     }
 
-    // ── Idempotency check (#payment-idempotency) ─────────────────────────────
-    if (task.idempotencyKey) {
-      const existing = getIdempotencyResult(task.idempotencyKey, task.payload);
-      if (existing && 'conflict' in existing) {
-        return {
-          success: false,
-          taskType: task.type,
-          error: `Idempotency key "${task.idempotencyKey}" already used with a different payload`,
-          errorType: ErrorType.IdempotencyConflict,
-          correlationId,
-        };
-      }
-      if (existing) {
-        taskLog.info(
-          { idempotencyKey: task.idempotencyKey },
-          'Returning cached result for idempotent request'
-        );
-        return { ...existing, correlationId };
-      }
+    if (!task.idempotencyKey) {
+      return this.dispatch(task, correlationId, taskLog);
     }
 
+    // ── Idempotency claim (#payment-idempotency, #950, #951) ─────────────────
+    // Atomically claim the key with an in_progress record before executing so
+    // two concurrent requests with the same key cannot both execute.
+    const key = task.idempotencyKey;
+    const claim = claimIdempotencyKey(key, task.type, task.payload);
+    if (claim.status === 'conflict') {
+      return {
+        success: false,
+        taskType: task.type,
+        error: `Idempotency key "${key}" already used with a different payload`,
+        errorType: ErrorType.IdempotencyConflict,
+        correlationId,
+      };
+    }
+    if (claim.status === 'in_progress') {
+      return {
+        success: false,
+        taskType: task.type,
+        error: `A request with idempotency key "${key}" is already in progress`,
+        errorType: ErrorType.IdempotencyInProgress,
+        statusCode: 409,
+        correlationId,
+      };
+    }
+    if (claim.status === 'cached') {
+      taskLog.info({ idempotencyKey: key }, 'Returning cached result for idempotent request');
+      return { ...claim.result, correlationId };
+    }
+
+    let result: AgentResult;
+    try {
+      result = await this.dispatch(task, correlationId, taskLog);
+    } catch (err) {
+      releaseIdempotencyKey(key);
+      throw err;
+    }
+    // Cache successes and definitive failures; release the key on transient
+    // failures so a retry with the same key re-executes (#950).
+    if (result.success || !isRetryableFailure(result)) {
+      saveIdempotencyResult(key, task.type, task.payload, result);
+    } else {
+      releaseIdempotencyKey(key);
+    }
+    return result;
+  }
+
+  /** Capacity check + execution, after the idempotency claim. */
+  private async dispatch(
+    task: AgentTask,
+    correlationId: string,
+    taskLog: ReturnType<typeof createLogger>
+  ): Promise<AgentResult> {
     // ── Concurrency rate limit — queue when saturated if queueCapacity allows,
     // otherwise reject ──
     if (this.activeTasks >= config.MAX_CONCURRENT_TASKS) {
@@ -1369,6 +1767,7 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
   ): Promise<AgentResult> {
     this.activeTasks++;
     this.emit('task:started', { taskType: task.type, correlationId });
+    recordTask(correlationId, task); // no-op unless NODAL_RECORD_DIR is set
     const startMs = Date.now();
 
     taskLog.info({ taskType: task.type }, 'Running task');
@@ -1378,10 +1777,14 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
       // Spending reservations taken for this run (#729): committed once the
       // tool succeeds, released if anything before that throws.
       let reservationIds: string[] = [];
+      let usdReservation: string | null = null;
       try {
-        if (VALUE_MOVING_TASK_TYPES.has(task.type) && isPaused()) {
+        const effectiveAgentId = task.agentId ?? this.agentId;
+        if (VALUE_MOVING_TASK_TYPES.has(task.type) && (effectiveAgentId ? isAgentPaused(effectiveAgentId) : isPaused())) {
           throw new AgentPausedError(
-            `Agent is paused — ${task.type} is halted until an operator resumes it`
+            effectiveAgentId
+              ? `Agent "${effectiveAgentId}" is paused — ${task.type} is halted until an operator resumes it`
+              : `Agent is paused — ${task.type} is halted until an operator resumes it`
           );
         }
 
@@ -1389,12 +1792,23 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
           assertDestinationsAllowed(task);
         }
 
+        // USD limit across all assets (#1158). Over the limit throws; a missing or
+        // stale price comes back as a hold reason, so the task is never paid unchecked.
+        let usdCheck: UsdCheck | null = null;
+        if (VALUE_MOVING_TASK_TYPES.has(task.type)) {
+          usdCheck = await usdLimiter.check(taskSpends(task));
+        }
+
         if (VALUE_MOVING_TASK_TYPES.has(task.type) && !this.approvedTasks.has(task)) {
+          // Payee trust (#1156): a first payment to a new or flagged payee is held, with the reasons.
+          const reasons = await payeeTrust.assess(extractPayments(task.type, task.payload));
+          if (usdCheck?.hold) reasons.push(usdCheck.hold);
+          if (reasons.length > 0) this.holdReasons.set(task, reasons);
           const held = this.holdForApproval(task, correlationId);
           if (held) return held;
         }
 
-        reservationIds = reserveTaskSpends(task);
+        reservationIds = reserveTaskSpends(task, this.tracker, effectiveAgentId);
 
         let data: unknown;
 
@@ -1520,6 +1934,10 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
             data = await this.nanoPaymentTool.execute(task.payload);
             break;
 
+          case 'claimable_balance':
+            data = await this.claimableBalanceTool.execute(task.payload);
+            break;
+
           default: {
             // Registry dispatch (#746): built-in tools without a case above and
             // custom tools added with registerTool().
@@ -1536,10 +1954,15 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
               assertWithinSpendingLimit: (amount) => {
                 if (typeof amount !== 'string') return; // the tool's schema rejects it
                 reservationIds.push(
-                  reserveSpendingLimit({
-                    amount,
-                    assetKey: assetKey(config.X402_ASSET_CODE, config.X402_ASSET_ISSUER),
-                  })
+                  reserveSpendingLimit(
+                    {
+                      amount,
+                      assetKey: assetKey(config.X402_ASSET_CODE, config.X402_ASSET_ISSUER),
+                      ...(task.category ? { category: task.category } : {}),
+                    },
+                    this.tracker,
+                    effectiveAgentId
+                  )
                 );
               },
             };
@@ -1557,11 +1980,16 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
           }
         }
 
-        for (const id of reservationIds) spendingTracker.commit(id);
+        for (const id of reservationIds) this.tracker.commit(id);
         reservationIds = [];
+        if (usdReservation) usdLimiter.commit(usdReservation);
+        usdReservation = null;
+        payeeTrust.recordPayment(extractPayments(task.type, task.payload).map((p) => p.destination));
 
         // ── Persist successful result with duration ───────────────────────────────
         const durationMs = Date.now() - startMs;
+        const timestamp = new Date().toISOString();
+        const approvalId = this.approvedTaskIds.get(task);
         taskLog.info({ taskType: task.type, durationMs }, 'Task completed');
         const result: AgentResult = {
           success: true,
@@ -1569,23 +1997,72 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
           data,
           correlationId,
           durationMs,
+          ...explorerLinksFor(config.STELLAR_NETWORK, data),
         };
+
+        // Signed payment receipt for settled value-moving tasks (#1147).
+        if (
+          VALUE_MOVING_TASK_TYPES.has(task.type) &&
+          data !== null &&
+          typeof data === 'object'
+        ) {
+          const d = data as Record<string, unknown>;
+          const txHash = optionalString(d.txHash);
+          if (txHash) {
+            try {
+              const p = (task.payload ?? {}) as Record<string, unknown>;
+              const spends = taskSpends(task);
+              const primary = spends[0];
+              const amount = primary?.amount ?? optionalString(p.amount) ?? '0';
+              const asset = primary?.assetKey ?? optionalString(p.assetCode) ?? 'XLM';
+              const payee = optionalString(p.destination ?? p.payTo) ?? 'unknown';
+              const signedReceipt = createSignedReceipt(
+                {
+                  issuedAt: timestamp,
+                  network: config.STELLAR_NETWORK,
+                  taskType: task.type,
+                  payer: this.treasury?.treasuryAccount ?? this.signer.publicKey(),
+                  payee,
+                  amount,
+                  asset,
+                  txHash,
+                  ...(optionalString(p.memo) ? { memo: optionalString(p.memo)! } : {}),
+                  ...(task.category ? { category: task.category } : {}),
+                  ...(approvalId ? { approvalId } : {}),
+                  ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
+                  correlationId,
+                },
+                this.signer
+              );
+              saveReceipt(signedReceipt);
+              result.receiptId = signedReceipt.receipt.id;
+              result.receiptUrl = `/receipts/${encodeURIComponent(signedReceipt.receipt.id)}`;
+              result.receiptPdfUrl = `/receipts/${encodeURIComponent(signedReceipt.receipt.id)}.pdf`;
+            } catch (receiptErr) {
+              taskLog.warn(
+                {
+                  taskType: task.type,
+                  error: redactSecretString(describeError(receiptErr)),
+                },
+                'Failed to generate or persist signed payment receipt'
+              );
+            }
+          }
+        }
+
         this.emit('task:complete', result);
 
         // Persist result for all paths (#failed-results-persistence)
-        const timestamp = new Date().toISOString();
         saveResult({ ...result, timestamp });
-
-        // Store idempotency result if key provided (#payment-idempotency)
-        if (task.idempotencyKey) {
-          saveIdempotencyResult(task.idempotencyKey, task.type, task.payload, result);
-        }
 
         // The transaction is already on-chain at this point, so an audit-log
         // failure is logged loudly rather than reported as a task failure that
         // could prompt the caller to resubmit the payment.
         try {
-          const auditEntry = buildAuditEntry(task, data, correlationId, timestamp);
+          const auditEntry = buildAuditEntry(task, data, correlationId, timestamp, {
+            approvalId,
+            agentId: effectiveAgentId,
+          });
           if (auditEntry) appendAuditEntry(auditEntry);
         } catch (auditErr) {
           taskLog.error(
@@ -1601,8 +2078,10 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
 
         return result;
       } catch (err) {
-        for (const id of reservationIds) spendingTracker.release(id);
+        for (const id of reservationIds) this.tracker.release(id);
         reservationIds = [];
+        if (usdReservation) usdLimiter.release(usdReservation);
+        usdReservation = null;
         const safe = redactSecretString(describeError(err));
         const sanitized = sanitizePayload(task.payload);
         taskLog.error(
@@ -1623,11 +2102,6 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
         // Persist failed result (#failed-results-persistence)
         const timestamp = new Date().toISOString();
         saveResult({ ...result, timestamp });
-
-        // Store idempotency result for failures too (#payment-idempotency)
-        if (task.idempotencyKey) {
-          saveIdempotencyResult(task.idempotencyKey, task.type, task.payload, result);
-        }
 
         void dispatchWebhook(result);
         return result;
@@ -1697,11 +2171,6 @@ export class PayFiAgent extends EventEmitter<AgentEvents> {
       // Persist middleware failure result
       const timestamp = new Date().toISOString();
       saveResult({ ...result, timestamp });
-
-      // Store idempotency result for middleware failures too
-      if (task.idempotencyKey) {
-        saveIdempotencyResult(task.idempotencyKey, task.type, task.payload, result);
-      }
 
       void dispatchWebhook(result);
       return result;

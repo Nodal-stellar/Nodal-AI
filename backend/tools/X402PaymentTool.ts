@@ -13,12 +13,12 @@ import { Caip2NetworkId, fromCaip2, toCaip2, withBackoffGuard } from '../network
 import { StellarPaymentTool } from './StellarPaymentTool';
 import { buildMemo } from './MemoAttachmentTool';
 import { logger } from '../utils/logger';
-import { INonceStore, SqliteNonceStore, MAX_NONCE_TTL_MS } from '../nonce_store';
+import { INonceStore, MAX_NONCE_TTL_MS } from '../nonce_store';
 import { getStorage } from '../db/storage';
 import { TransactionFailureError } from '../errors';
+import { toStroops } from '../utils/amount';
 import { stellarPublicKeySchema } from '../utils/stellarSchemas';
 import { x402RateLimiter } from '../x402_rate_limiter';
-import { getDb } from '../persistence';
 
 /**
  * Best-effort recovery of a transaction hash from a submission error.
@@ -122,7 +122,7 @@ function assertAcceptableChallengeTerms(challenge: X402Challenge): void {
     }
   }
 
-  if (config.X402_MAX_PRICE && parseFloat(challenge.amount) > parseFloat(config.X402_MAX_PRICE)) {
+  if (config.X402_MAX_PRICE && toStroops(challenge.amount) > toStroops(config.X402_MAX_PRICE)) {
     throw new Error(
       `x402: challenge amount ${challenge.amount} exceeds X402_MAX_PRICE of ${config.X402_MAX_PRICE}`
     );
@@ -149,11 +149,7 @@ export class X402PaymentTool {
     this.signer = signer;
     this.paymentTool = new StellarPaymentTool(signer);
     this.horizonServer = horizonServer;
-    this.nonceStore =
-      nonceStore ??
-      (config.STORAGE_BACKEND === 'postgres'
-        ? getStorage().nonceStore()
-        : new SqliteNonceStore(getDb()));
+    this.nonceStore = nonceStore ?? getStorage().nonceStore();
   }
 
   /**
@@ -335,7 +331,7 @@ export class X402PaymentTool {
       throw new Error('x402 verification failed: missing operation');
     }
 
-    const parsed = this.extractOp(op);
+    const parsed = this.extractOp(op as unknown as Record<string, unknown>);
 
     if (parsed.to !== originalChallenge.payTo) {
       throw new Error('x402 verification failed: destination mismatch');
@@ -363,14 +359,15 @@ export class X402PaymentTool {
     }
   }
 
-  private extractOp(op: any) {
+  private extractOp(op: Record<string, unknown>) {
+    const asset = op.asset as { code?: string } | undefined;
     return {
       to: op.to || op.destination,
       amount: op.amount,
       // Horizon payment ops for native XLM carry `asset_type: "native"` and no
       // asset_code field at all — without this, every legitimate XLM payment
       // would fail verification with a spurious asset mismatch.
-      assetCode: op.asset_type === 'native' ? 'XLM' : op.asset_code || op.asset?.code,
+      assetCode: op.asset_type === 'native' ? 'XLM' : op.asset_code || asset?.code,
       from: op.from || op.source_account,
     };
   }

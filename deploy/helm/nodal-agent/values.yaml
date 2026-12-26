@@ -1,0 +1,80 @@
+replicaCount: 1  # SQLite state is per pod; use STORAGE_BACKEND=postgres before scaling out.
+
+image:
+  repository: ghcr.io/nodal-stellar/nodal-ai
+  tag: ""          # defaults to .Chart.AppVersion
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Non-secret configuration, rendered into env vars. Testnet by default.
+env:
+  STELLAR_NETWORK: testnet
+  HORIZON_URL: https://horizon-testnet.stellar.org
+  SOROBAN_RPC_URL: https://soroban-testnet.stellar.org
+  LOG_LEVEL: info
+
+# Secret holding AGENT_SECRET_KEY (required) and optionally ADMIN_API_TOKEN,
+# WEBHOOK_SECRET, … — every key becomes an env var.
+#   kubectl create secret generic nodal-agent --from-literal=AGENT_SECRET_KEY=S...
+secret:
+  # Use an existing Secret (recommended).
+  existingSecret: ""
+  # Or let the chart create one from these values (dev/kind only).
+  create: false
+  values: {}
+  #   AGENT_SECRET_KEY: S...
+
+port: 3000
+
+service:
+  type: ClusterIP
+  port: 80
+
+persistence:
+  enabled: true
+  size: 1Gi
+  storageClass: ""
+  accessModes: [ReadWriteOnce]
+
+probes:
+  liveness:
+    path: /livez
+    initialDelaySeconds: 10
+    periodSeconds: 15
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readiness:
+    path: /readyz
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  startup:
+    path: /livez
+    periodSeconds: 5
+    failureThreshold: 24  # 2 minutes for config load / migrations
+
+resources:
+  requests: { cpu: 100m, memory: 128Mi }
+  limits: { memory: 512Mi }
+
+podSecurityContext:
+  # The image's `agent` user is non-numeric, so a numeric UID is set for runAsNonRoot.
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile: { type: RuntimeDefault }
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: { drop: [ALL] }
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

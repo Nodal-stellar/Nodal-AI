@@ -153,6 +153,11 @@ export function fromCaip2(id: string): StellarNetworkName {
   throw new Error(`Unknown Stellar CAIP-2 network identifier: ${id}`);
 }
 
+// ─── Block explorer links ──────────────────────────────────────────
+
+export { explorerTxUrl, explorerAccountUrl, explorerLinksFor } from './explorer';
+export type { ExplorerLinks } from './explorer';
+
 // ─── Internal ──────────────────────────────────────────────────────
 
 function clearBackoff(generation?: number): void {

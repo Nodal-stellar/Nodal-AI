@@ -1,3 +1,7 @@
+---
+description: "Nodal AI API reference."
+---
+
 # API Reference
 
 The API reference is generated from the TypeScript source code using TypeDoc.

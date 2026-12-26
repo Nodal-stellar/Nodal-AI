@@ -42,6 +42,7 @@ vi.mock('../backend/config', () => {
   return {
     config: {
       STELLAR_NETWORK: 'testnet',
+      APPROVAL_THRESHOLDS_MAP: new Map<string, string>(),
       AGENT_SPENDING_LIMIT: '1000',
       PAYMENT_DESTINATION_POLICY: 'open',
       SPENDING_LIMITS_MAP: new Map<string, string>(),

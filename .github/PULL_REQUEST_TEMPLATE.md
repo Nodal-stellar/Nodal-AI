@@ -40,3 +40,7 @@ Before submitting, please confirm:
 ## Additional Notes
 
 Any additional context or concerns that reviewers should be aware of.
+
+## Thanks
+
+Thank you for contributing! If Nodal helps you, please ⭐ the repo.

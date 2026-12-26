@@ -1,3 +1,7 @@
+---
+description: "Nodal AI architecture: agent orchestration, tools, contracts and simulation gates."
+---
+
 # Architecture
 
 Nodal AI follows a modular architecture designed for security and extensibility.

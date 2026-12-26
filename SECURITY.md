@@ -5,6 +5,7 @@
 | Version | Supported |
 | ------- | --------- |
 | `main`  | ✅ Active security patches |
+| `v1.0.0`| ✅ Current stable release  |
 | `< 1.0` | ❌ No longer supported |
 
 Only the latest commit on `main` receives security patches at this stage of the project. Pin to a specific commit SHA if you need a stable, audited snapshot.
@@ -77,6 +78,10 @@ Before any x402 payment is triggered, the incoming challenge is validated for:
 - Validation runs before any keypair access or transaction construction.
 - Challenges failing any check are dropped without triggering a payment.
 
+### 4. AI-Initiated Payments
+
+An LLM, MCP client, or event trigger can only propose a task; spending limits, the destination policy, approvals, and the kill switch are enforced in the agent, not in a prompt. [AI Payment Safety](./docs/guide/ai-safety.md) maps the entry points to their controls, recommends production settings, and lists known limitations. Review it before enabling `MCP_ALLOW_PAYMENTS` or `TRIGGER_ALLOW_PAYMENTS`.
+
 ---
 
 ## Secret Management: The `agentKeypair()` Closure
@@ -113,6 +118,12 @@ const cfg: AgentConfig = {
 | Zod validation errors echoing the raw value | `formatValidationErrors` applies a regex redaction pass over all error messages before writing to stderr. |
 
 **Calling convention:** code that needs to sign a transaction must call `config.agentKeypair()` explicitly. This deliberate friction makes secret access visible at review time and auditable via static analysis.
+
+---
+
+## Incident Response
+
+If a key or token leaks, or the agent moves funds it should not, follow the [Incident Response Runbook](./docs/runbooks/incident.md). It lists, in order and with exact commands, how to detect, contain (pause, disable triggers and MCP), rotate keys and tokens, verify the audit log, reconcile spending and communicate.
 
 ---
 

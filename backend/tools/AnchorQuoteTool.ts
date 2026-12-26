@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { config } from '../config';
 import { withRetry } from '../rpc_client';
 import { withBackoffGuard } from '../network';
+import { tracedHttpCall } from '../utils/http';
 
 export const AnchorQuoteInputSchema = z
   .object({
@@ -84,11 +85,17 @@ export class AnchorQuoteTool {
     const response = await withBackoffGuard(() =>
       withRetry(
         () =>
-          axios.get(url, {
-            params,
-            headers,
-            timeout: 10_000,
-          }),
+          tracedHttpCall(
+            'GET',
+            url,
+            (traceHeaders) =>
+              axios.get(url, {
+                params,
+                headers: { ...headers, ...traceHeaders },
+                timeout: 10_000,
+              }),
+            (res) => res.status
+          ),
         config.MAX_RETRIES,
         config.RETRY_DELAY_MS
       )

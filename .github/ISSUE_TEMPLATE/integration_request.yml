@@ -1,0 +1,37 @@
+name: Integration request
+description: Ask for Nodal AI to work with a framework, service or tool
+title: "[INTEGRATION] "
+labels: ["integration", "enhancement"]
+body:
+  - type: input
+    id: framework
+    attributes:
+      label: Framework, service or tool
+      placeholder: "LangChain, Vercel AI SDK, n8n, ..."
+    validations:
+      required: true
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use case
+      description: What are you trying to do, and why is the current API not enough?
+    validations:
+      required: true
+  - type: textarea
+    id: shape
+    attributes:
+      label: What would a good integration look like?
+      description: A code sketch or the interface you would expect.
+  - type: input
+    id: docs
+    attributes:
+      label: Link to the other project's docs
+      placeholder: "https://"
+  - type: dropdown
+    id: contribute
+    attributes:
+      label: Would you like to build it?
+      options:
+        - "Yes"
+        - "Maybe, with guidance"
+        - "No"

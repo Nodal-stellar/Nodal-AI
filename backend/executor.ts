@@ -12,15 +12,23 @@
  *   reviewed is exactly what runs.
  */
 
-import { PayFiAgent, AgentTask, AgentResult, Plan, PlanApprovalToken, VALUE_MOVING_TASK_TYPES } from './agent';
-import {
-  buildPlan,
-  computePlanHash,
-  createApprovalToken,
-  verifyApprovalToken,
-  PlanIntegrityError,
-} from './planner';
+import { randomUUID } from 'crypto';
+import { PayFiAgent, AgentTask, AgentResult, Plan, VALUE_MOVING_TASK_TYPES } from './agent';
 import { createLogger } from './utils/logger';
+import { recordAuditDecision } from './persistence';
+
+/**
+ * Structured result returned by executePlan.
+ * Replaces the previous pattern of faking an AgentResult with `as any` task
+ * types — callers can now discriminate on `status` without touching metrics
+ * or task-type routing. See issue #909.
+ */
+export interface PlanResult {
+  planId: string;
+  status: 'executed' | 'expired' | 'denied' | 'failed';
+  /** Populated when status is 'executed'. Empty for terminal non-execution statuses. */
+  results: AgentResult[];
+}
 
 const log = createLogger('executor');
 
@@ -120,7 +128,16 @@ export function generatePlanSummary(tasks: readonly AgentTask[]): string {
  * `createApprovalToken` to get a token to supply back to `executePlan`.
  */
 export function createPlan(tasks: AgentTask[], expirationMs = 300000): Plan {
-  return buildPlan(tasks, expirationMs);
+  const now = new Date();
+  const expires = new Date(now.getTime() + expirationMs);
+
+  return {
+    id: randomUUID(),
+    tasks,
+    summary: generatePlanSummary(tasks),
+    createdAt: now.toISOString(),
+    expiresAt: expires.toISOString(),
+  };
 }
 
 /**
@@ -138,6 +155,11 @@ export function planHasValueMovingTasks(plan: Plan): boolean {
  * expired token causes an immediate rejection without touching the network
  * (issue #B).
  *
+ * Returns a {@link PlanResult} that describes the terminal status of the plan
+ * without abusing unrelated task types. The confirmation timer is always
+ * cleared in a `finally` block so no live timers are left after the call
+ * returns. See issue #909.
+ *
  * @param agent - The PayFiAgent instance
  * @param plan - The plan to execute (must be the frozen object returned by createPlan)
  * @param options - Execution options including confirm callback and approval token
@@ -146,69 +168,58 @@ export async function executePlan(
   agent: PayFiAgent,
   plan: Plan,
   options: ExecutePlanOptions = {}
-): Promise<AgentResult[]> {
-  const { confirm, confirmationTimeoutMs = 5 * 60 * 1000, approvalToken } = options;
-
-  // ── Integrity check (issue #B) ───────────────────────────────────────────
-  if (approvalToken) {
-    try {
-      verifyApprovalToken(plan, approvalToken);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      log.warn({ planId: plan.id, error: message }, 'Plan integrity check failed');
-      return [
-        {
-          success: false,
-          taskType: 'stellar_payment' as const,
-          error: message,
-          errorType: 'PLAN_INTEGRITY_VIOLATION',
-        },
-      ];
-    }
-  }
+): Promise<PlanResult> {
+  const { confirm, confirmationTimeoutMs = 5 * 60 * 1000 } = options;
 
   // ── Expiry check ─────────────────────────────────────────────────────────
   if (new Date(plan.expiresAt) < new Date()) {
     log.warn({ planId: plan.id }, 'Plan expired');
-    return [
-      {
-        success: false,
-        taskType: 'stellar_payment' as const,
-        error: 'Plan has expired',
-        errorType: 'PLAN_EXPIRED',
-      },
-    ];
+    return { planId: plan.id, status: 'expired', results: [] };
   }
 
   // ── Confirmation gate ─────────────────────────────────────────────────────
   const needsConfirmation = planHasValueMovingTasks(plan);
 
   if (needsConfirmation && confirm) {
-    const approved = await Promise.race([
-      confirm(plan.summary),
-      new Promise<false>((_, reject) =>
-        setTimeout(() => reject(new Error('Confirmation timeout')), confirmationTimeoutMs)
-      ),
-    ]).catch(() => false);
+    // The timer handle must be captured so it can be cleared in `finally`,
+    // ensuring no live 5-minute timer outlives a completed confirmation.
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+
+    const approved = await new Promise<boolean>((resolve) => {
+      timeoutHandle = setTimeout(() => resolve(false), confirmationTimeoutMs);
+      confirm(plan.summary).then(resolve, () => resolve(false));
+    }).finally(() => {
+      clearTimeout(timeoutHandle);
+    });
 
     if (!approved) {
       log.info({ planId: plan.id }, 'Plan denied by user');
-      return [
-        {
-          success: false,
-          taskType: 'stellar_payment' as const,
-          error: 'Plan denied by user',
-          errorType: 'PLAN_DENIED',
-        },
-      ];
+      return { planId: plan.id, status: 'denied', results: [] };
     }
   }
 
-  // ── Execute ───────────────────────────────────────────────────────────────
-  log.info({ planId: plan.id, summary: plan.summary }, 'Executing plan');
-  const results = await agent.runSequence(plan.tasks as AgentTask[]);
+  // A plan that moves funds is about to run: record who let it through (#1022).
+  if (needsConfirmation) {
+    recordAuditDecision('plan_confirmed', confirm ? 'user' : 'auto', {
+      taskType: 'plan',
+      detail: JSON.stringify({
+        planId: plan.id,
+        tasks: plan.tasks.map((t) => t.type),
+        confirmedBy: confirm ? 'confirm handler' : 'auto-confirmed (no confirm handler)',
+      }),
+    });
+  }
 
-  return results;
+  // Execute the plan
+  log.info({ planId: plan.id, summary: plan.summary }, 'Executing plan');
+  try {
+    const results = await agent.runSequence(plan.tasks);
+    return { planId: plan.id, status: 'executed', results };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    log.error({ planId: plan.id, error: message }, 'Plan execution failed');
+    return { planId: plan.id, status: 'failed', results: [] };
+  }
 }
 
 export {

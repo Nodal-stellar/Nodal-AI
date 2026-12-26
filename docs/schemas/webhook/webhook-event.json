@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nodal-stellar.github.io/Nodal-AI/schemas/webhook/webhook-event.json",
+  "title": "WebhookEvent",
+  "description": "Any event Nodal AI delivers to WEBHOOK_URL. Events with an \"event\" field are lifecycle events; the rest are task results.",
+  "oneOf": [
+    {
+      "$ref": "agent-state.json"
+    },
+    {
+      "$ref": "mpp-channel-expired.json"
+    },
+    {
+      "$ref": "task-result.json"
+    }
+  ]
+}

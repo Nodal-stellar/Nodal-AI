@@ -1,0 +1,28 @@
+{
+  "name": "create-nodal-agent",
+  "version": "0.1.0",
+  "description": "Scaffold a Nodal AI Stellar agent: x402 buyer/seller, MCP server, escrow bot or Telegram approvals",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "create-nodal-agent": "./bin/create-nodal-agent.mjs"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "templates"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Nodal-stellar/Nodal-AI.git",
+    "directory": "packages/create-nodal-agent"
+  },
+  "homepage": "https://github.com/Nodal-stellar/Nodal-AI",
+  "keywords": ["stellar", "x402", "ai-agent", "create", "scaffold", "nodal"]
+}

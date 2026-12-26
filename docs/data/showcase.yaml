@@ -1,0 +1,31 @@
+# Entries for the "Built with Nodal" gallery (docs/showcase.md).
+# Add new entries at the end. See docs/showcase.md for how to submit one.
+#
+# Fields:
+#   name         required  project name
+#   description  required  one or two sentences
+#   links        required  list of { label, url }
+#   tags         optional  short lowercase words
+#   screenshot   optional  path under docs/public/ (for example /showcase/my-project.png)
+#   author       optional  GitHub handle or team
+- name: Nodal AI Dashboard
+  description: A web dashboard for monitoring and controlling agents in real time, with a live spending gauge, task history, pending approvals and a pause/resume control.
+  links:
+    - label: Source
+      url: https://github.com/Nodal-stellar/Nodal-AI/tree/main/apps/dashboard
+  tags: [dashboard, approvals, first-party]
+  author: Nodal-stellar
+- name: nodal-ai-client (Python)
+  description: A thin Python client over the Nodal AI Agent HTTP API, with an optional LangChain tool wrapper, for building agents in Python.
+  links:
+    - label: Source
+      url: https://github.com/Nodal-stellar/Nodal-AI/tree/main/clients/python
+  tags: [python, langchain, client, first-party]
+  author: Nodal-stellar
+- name: x402 full-flow example
+  description: An end-to-end x402 v2 example. A local Express server gates a resource with the Nodal paywall, and an agent fetches it with automatic payment.
+  links:
+    - label: Source
+      url: https://github.com/Nodal-stellar/Nodal-AI/blob/main/scripts/examples/x402_full_flow.ts
+  tags: [x402, express, example, first-party]
+  author: Nodal-stellar

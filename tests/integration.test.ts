@@ -49,6 +49,7 @@ vi.mock('../backend/rpc_client', () => ({
 vi.mock('../backend/config', () => ({
   config: {
     STELLAR_NETWORK: 'testnet',
+    APPROVAL_THRESHOLDS_MAP: new Map<string, string>(),
     HORIZON_URL: 'https://horizon-testnet.stellar.org',
     SOROBAN_RPC_URL: 'https://soroban-testnet.stellar.org',
     AGENT_PUBLIC_KEY: 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5',

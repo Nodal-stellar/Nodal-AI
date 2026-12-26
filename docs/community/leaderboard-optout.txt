@@ -1,0 +1,2 @@
+# GitHub handles to leave out of the leaderboard, one per line.
+# Add yours (with or without the @) in a pull request, or ask a maintainer.

@@ -1,147 +1,81 @@
 /**
  * backend/persistence.ts
  *
- * SQLite-backed persistence for PayFiAgent:
- *   1. AgentResult audit trail (agent_results)
- *   2. SpendingTracker's rolling window (spending_records) — reservations are
- *      addressable by id so a rolled-back spend is deleted rather than
- *      reloaded after a process restart (#731).
- *   3. The tamper-evident audit log, agent state, approvals, idempotency keys
- *      and x402 rate records.
- *
- * The DB path is configured via DB_PATH (default: ./agent.db).
- * Pass ":memory:" for in-process testing via _setDb().
+ * Persistence module for Nodal AI (#957).
+ * Database operations delegate to the storage layer and backend/db/sqlite.ts.
+ * Note: No direct database connection exists here; all connection
+ * management resides exclusively in backend/db/.
  */
 
 import { createHash } from 'crypto';
-import Database from 'better-sqlite3';
+import type Database from 'better-sqlite3';
 import type { AgentResult } from './agent';
-import { config } from './config';
-import { migrateSqlite } from './db/migrate';
+import type { SignedPaymentReceipt } from './receipts';
+import * as sqlite from './db/sqlite';
+import { createLogger } from './utils/logger';
+
+const auditLog = createLogger('audit');
+
+// ─── Agent results ────────────────────────────────────────────────────────────
 
 export type PersistedResult = AgentResult & { timestamp: string };
 
-let _db: Database.Database | null = null;
-
-/**
- * Bring the schema up to date by applying the numbered migrations in
- * `backend/db/migrations/` (#821).
- *
- * Applied both to the lazily opened connection and to any DB injected through
- * `_setDb()`, so a test database has the same shape as a real one and the two
- * cannot drift apart.
- */
-function applySchema(db: Database.Database): void {
-  migrateSqlite(db);
-}
-
-/**
- * The shared connection, opened (and migrated) on first use. Exposed so other
- * SQLite-backed stores can reuse it instead of opening a second handle.
- */
-export function getDb(): Database.Database {
-  if (!_db) {
-    // config is a lazy proxy: nothing reads it until this line, so tests can
-    // still inject a database via _setDb() without any Stellar configuration.
-    _db = new Database(config.DB_PATH);
-    applySchema(_db);
-  }
-  return _db;
-}
-
-/**
- * Close the live connection and drop the cached handle (#644).
- *
- * `getDb()` owns the only `better-sqlite3` handle, so releasing it belongs here
- * rather than in DatabaseManager. After this call the next access re-opens a
- * fresh connection via `getDb()`. Safe to call when no connection is open.
- */
 export function closeDb(): void {
-  if (_db) {
-    _db.close();
-    _db = null;
-  }
+  sqlite.closeDb();
 }
 
-/**
- * Execute a trivial query against the live connection (#234).
- *
- * `getDb()` owns the only `better-sqlite3` handle, so the probe belongs here
- * rather than in DatabaseManager — duplicating connection ownership to satisfy
- * a health check would mean the check exercised a handle the app does not use.
- *
- * Throws if the file is missing, corrupt, or the connection is in a bad state,
- * which is exactly what an in-memory boolean cannot detect.
- */
 export function probeDb(): void {
-  getDb().prepare('SELECT 1').get();
+  sqlite.probeDb();
 }
 
 export function saveResult(result: PersistedResult): void {
-  getDb()
-    .prepare(
-      `INSERT INTO agent_results (timestamp, taskType, success, data, error, errorType, correlationId, durationMs)
-       VALUES (@timestamp, @taskType, @success, @data, @error, @errorType, @correlationId, @durationMs)`
-    )
-    .run({
-      timestamp: result.timestamp,
-      taskType: result.taskType,
-      success: result.success ? 1 : 0,
-      data: result.data !== undefined ? JSON.stringify(result.data) : null,
-      error: result.error ?? null,
-      errorType: result.errorType ?? null,
-      correlationId: result.correlationId ?? null,
-      durationMs: result.durationMs ?? null,
-    });
+  sqlite.saveResult(result);
+}
+
+/**
+ * Drop agent_results rows older than `beforeIso` (#963). ISO-8601 timestamps
+ * compare correctly as plain strings, so no numeric conversion is needed.
+ */
+export function pruneResults(beforeIso: string): number {
+  return sqlite.pruneResults(beforeIso);
 }
 
 export function getResults(limit = 100, offset = 0): PersistedResult[] {
-  const rows = getDb()
-    .prepare(
-      `SELECT timestamp, taskType, success, data, error, errorType, correlationId, durationMs
-       FROM agent_results ORDER BY id DESC LIMIT ? OFFSET ?`
-    )
-    .all(limit, offset) as Array<{
-    timestamp: string;
-    taskType: string;
-    success: number;
-    data: string | null;
-    error: string | null;
-    errorType: string | null;
-    correlationId: string | null;
-    durationMs: number | null;
-  }>;
-
-  return rows.map((r) => {
-    const result: PersistedResult = {
-      timestamp: r.timestamp,
-      taskType: r.taskType as AgentResult['taskType'],
-      success: r.success === 1,
-      data: r.data !== null ? JSON.parse(r.data) : undefined,
-    };
-    if (r.error !== null) result.error = r.error;
-    if (r.errorType !== null) result.errorType = r.errorType;
-    if (r.correlationId !== null) result.correlationId = r.correlationId;
-    if (r.durationMs !== null) result.durationMs = r.durationMs;
-    return result;
-  });
+  return sqlite.getResults(limit, offset);
 }
 
-// ─── Audit log (#744) ─────────────────────────────────────────────────────────
+// ─── Cryptographic audit log (#243) ───────────────────────────────────────────
 
-/** `prevHash` of the first row in the chain. */
 export const AUDIT_GENESIS_HASH = '0'.repeat(64);
 
-/** Who/what/why of one signed transaction. */
+/**
+ * What an audit entry records (#1022): a signed transaction, or one of the
+ * decisions that lead to transactions being signed or halted.
+ */
+export type AuditEventType =
+  | 'tx_signed'
+  | 'approval_decided'
+  | 'agent_paused'
+  | 'agent_resumed'
+  | 'trigger_fired'
+  | 'plan_confirmed'
+  | 'mandate_verified';
+
 export interface AuditEntry {
   ts: string;
-  correlationId: string | null;
+  correlationId?: string;
   taskType: string;
-  txHash: string;
-  envelopeHash: string | null;
-  destination: string | null;
-  asset: string | null;
-  amount: string | null;
+  txHash?: string;
+  envelopeHash?: string;
+  destination?: string;
+  asset?: string;
+  amount?: string;
+  /** Defaults to `tx_signed`, the only kind of entry written before #1022. */
+  eventType?: AuditEventType;
+  /** Who made the decision: an approver name, `admin`, `trigger:<id>`, `plan:<id>`. */
+  actor?: string;
+  /** Decision details as JSON, e.g. `{"approvalId":"…","decision":"approved"}`. */
+  detail?: string;
 }
 
 export interface AuditRow extends AuditEntry {
@@ -152,287 +86,188 @@ export interface AuditRow extends AuditEntry {
 
 export interface AuditVerification {
   ok: boolean;
-  /** Number of rows checked. */
+  /** Rows verified before the first broken one (all rows when `ok`). */
   checked: number;
-  /** id of the first row that fails verification. */
+  /** Id of the first row that does not verify. */
   brokenAt?: number;
   reason?: string;
 }
 
-/**
- * `sha256(prevHash || row)`. The row is serialised as a JSON array in a fixed
- * column order so the encoding is unambiguous and independent of key order.
- */
 export function computeAuditHash(prevHash: string, entry: AuditEntry): string {
-  const row = JSON.stringify([
+  const fields = [
+    prevHash,
     entry.ts,
-    entry.correlationId,
+    entry.correlationId ?? '',
     entry.taskType,
-    entry.txHash,
-    entry.envelopeHash,
-    entry.destination,
-    entry.asset,
-    entry.amount,
-  ]);
-  return createHash('sha256').update(prevHash).update(row).digest('hex');
-}
+    entry.txHash ?? '',
+    entry.envelopeHash ?? '',
+    entry.destination ?? '',
+    entry.asset ?? '',
+    entry.amount ?? '',
+  ];
 
-/**
- * Append one signed transaction to the audit log, chained to the previous row.
- * Reading the last hash and inserting run in one transaction so two appends
- * can never chain off the same predecessor.
- */
-export function appendAuditEntry(entry: AuditEntry): AuditRow {
-  const db = getDb();
-  const append = db.transaction((e: AuditEntry): AuditRow => {
-    const last = db.prepare(`SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1`).get() as
-      { hash: string } | undefined;
-    const prevHash = last?.hash ?? AUDIT_GENESIS_HASH;
-    const hash = computeAuditHash(prevHash, e);
-    const info = db
-      .prepare(
-        `INSERT INTO audit_log
-           (ts, correlationId, taskType, txHash, envelopeHash, destination, asset, amount,
-            prevHash, hash)
-         VALUES
-           (@ts, @correlationId, @taskType, @txHash, @envelopeHash, @destination, @asset,
-            @amount, @prevHash, @hash)`
-      )
-      .run({ ...e, prevHash, hash });
-    return { ...e, id: Number(info.lastInsertRowid), prevHash, hash };
-  });
-  return append(entry);
-}
-
-/** Every audit row, oldest first. */
-export function getAuditLog(db: Database.Database = getDb()): AuditRow[] {
-  return db
-    .prepare(
-      `SELECT id, ts, correlationId, taskType, txHash, envelopeHash, destination, asset, amount,
-              prevHash, hash
-       FROM audit_log ORDER BY id ASC`
-    )
-    .all() as AuditRow[];
-}
-
-/**
- * Walk the chain from the genesis hash and recompute every row's hash.
- * Detects a modified row (its hash no longer matches its contents) and a
- * removed or reordered row (the next row's prevHash no longer links up).
- */
-export function verifyAuditChain(db: Database.Database = getDb()): AuditVerification {
-  const rows = getAuditLog(db);
-  let expectedPrev = AUDIT_GENESIS_HASH;
-  for (const row of rows) {
-    if (row.prevHash !== expectedPrev) {
-      return {
-        ok: false,
-        checked: rows.length,
-        brokenAt: row.id,
-        reason: 'prevHash does not match the previous row — a row was removed or reordered',
-      };
-    }
-    if (computeAuditHash(row.prevHash, row) !== row.hash) {
-      return {
-        ok: false,
-        checked: rows.length,
-        brokenAt: row.id,
-        reason: 'hash does not match row contents — the row was modified',
-      };
-    }
-    expectedPrev = row.hash;
+  // Rows written before #1022 are `tx_signed` with no actor or detail. Leaving
+  // those fields out of their canonical form keeps their stored hashes valid;
+  // every other row includes them, so changing any of them breaks the chain.
+  const eventType = entry.eventType ?? 'tx_signed';
+  if (eventType !== 'tx_signed' || entry.actor || entry.detail) {
+    fields.push(eventType, entry.actor ?? '', entry.detail ?? '');
   }
+
+  return createHash('sha256').update(fields.join('|')).digest('hex');
+}
+
+export function appendAuditEntry(entry: AuditEntry): AuditRow {
+  return sqlite.appendAuditEntry(entry);
+}
+
+/**
+ * Append a decision entry (#1022) to the same hash chain as signed
+ * transactions. A failure is logged rather than thrown: the decision itself
+ * (a pause, an approval) must still take effect.
+ */
+export function recordAuditDecision(
+  eventType: Exclude<AuditEventType, 'tx_signed'>,
+  actor: string,
+  entry: Omit<AuditEntry, 'ts' | 'eventType' | 'actor'>
+): void {
+  try {
+    appendAuditEntry({ ...entry, ts: new Date().toISOString(), eventType, actor });
+  } catch (err) {
+    auditLog.error(
+      { eventType, actor, error: err instanceof Error ? err.message : String(err) },
+      'Failed to append audit decision entry'
+    );
+  }
+}
+
+export function getAuditLog(db?: Database.Database): AuditRow[] {
+  return sqlite.getAuditLog(db);
+}
+
+/**
+ * Recompute the hash chain from the genesis hash forward (`npm run
+ * audit:verify`). Covers every entry type. Stops at the first row that was
+ * modified, removed or reordered.
+ *
+ * @param db - Database to verify; the agent's own database when omitted.
+ */
+export function verifyAuditChain(db?: Database.Database): AuditVerification {
+  const rows = getAuditLog(db);
+  let expectedPrevHash = AUDIT_GENESIS_HASH;
+
+  for (const [index, row] of rows.entries()) {
+    if (row.prevHash !== expectedPrevHash) {
+      return {
+        ok: false,
+        checked: index,
+        brokenAt: row.id,
+        reason: `prevHash does not match the previous row: a row was removed or reordered`,
+      };
+    }
+
+    if (row.hash !== computeAuditHash(row.prevHash, row)) {
+      return {
+        ok: false,
+        checked: index,
+        brokenAt: row.id,
+        reason: `hash does not match the row contents: the row was modified`,
+      };
+    }
+
+    expectedPrevHash = row.hash;
+  }
+
   return { ok: true, checked: rows.length };
 }
 
-/** One recorded payment inside the rolling spending window (#372). */
+// ─── Cumulative spending window (#244) ────────────────────────────────────────
+
 export interface SpendingRecord {
   amount: number;
   timestamp: number;
 }
 
-/** Append a payment to the persisted spending window. */
 export function saveSpendingRecord(record: SpendingRecord): void {
-  getDb()
-    .prepare(`INSERT INTO spending_records (amount, timestamp) VALUES (@amount, @timestamp)`)
-    .run({ amount: record.amount, timestamp: record.timestamp });
+  sqlite.saveSpendingRecord(record);
 }
 
-/** Records at or after `sinceMs`, oldest first. */
 export function loadSpendingRecords(sinceMs: number): SpendingRecord[] {
-  return getDb()
-    .prepare(
-      `SELECT amount, timestamp FROM spending_records
-       WHERE timestamp >= ? ORDER BY timestamp ASC`
-    )
-    .all(sinceMs) as SpendingRecord[];
+  return sqlite.loadSpendingRecords(sinceMs);
 }
 
-/** Drop records that have fallen out of the window. */
 export function pruneSpendingRecords(cutoffMs: number): void {
-  getDb().prepare(`DELETE FROM spending_records WHERE timestamp < ?`).run(cutoffMs);
+  sqlite.pruneSpendingRecords(cutoffMs);
 }
 
-/** Drop the whole persisted window. */
 export function clearSpendingRecords(): void {
-  getDb().prepare(`DELETE FROM spending_records`).run();
+  sqlite.clearSpendingRecords();
 }
 
-/** A spend held against the persisted window by {@link reserveSpendingRecord}. */
 export interface SpendingReservation {
-  /** Row id; pass to {@link deleteSpendingRecord} to release the hold. */
   id: number;
-  /** Cumulative total in the window, including this reservation. */
   total: number;
+  totalStroops?: bigint;
 }
 
-/**
- * Atomically check the window total and record `amount` against it (#822).
- *
- * The sum and the insert run in one IMMEDIATE transaction, which takes
- * SQLite's write lock up front, so two connections can never both see room
- * under `limit` and both insert.
- *
- * @throws if `amount` would push the total of records at or after `sinceMs`
- *   past `limit`; nothing is written in that case.
- */
 export function reserveSpendingRecord(
   amount: number,
   limit: number,
   sinceMs: number,
   now: number = Date.now()
 ): SpendingReservation {
-  const db = getDb();
-  const reserve = db.transaction((): SpendingReservation => {
-    const row = db
-      .prepare(
-        `SELECT COALESCE(SUM(amount), 0) AS total FROM spending_records
-         WHERE timestamp >= ?`
-      )
-      .get(sinceMs) as { total: number };
-    const total = row.total + amount;
-    if (total > limit) {
-      throw new Error(`Cumulative spending ${total} exceeds limit ${limit}`);
-    }
-    const info = db
-      .prepare(`INSERT INTO spending_records (amount, timestamp) VALUES (?, ?)`)
-      .run(amount, now);
-    return { id: Number(info.lastInsertRowid), total };
-  });
-  return reserve.immediate();
+  return sqlite.reserveSpendingRecord(amount, limit, sinceMs, now);
 }
 
-/** Remove one spending record, e.g. to release a reservation whose submission failed. */
 export function deleteSpendingRecord(id: number): void {
-  getDb().prepare(`DELETE FROM spending_records WHERE id = ?`).run(id);
+  sqlite.deleteSpendingRecord(id);
 }
 
-/**
- * A spend written by SpendingTracker, addressable by its reservation id
- * (#731) and attributed to an asset (#733).
- */
 export interface TrackedSpendingRecord {
-  /**
-   * Reservation id returned by SpendingTracker.reserve(). Rows written before
-   * migration 006 have none and are reported as `legacy-<rowid>`.
-   */
   id: string;
-  /** "XLM" or "CODE:ISSUER"; null for rows written before migration 006. */
   assetKey: string | null;
-  /** Exact amount in stroops (#734). */
   stroops: bigint;
-  /** Epoch milliseconds. */
   timestamp: number;
+  category?: string | null;
+  agentId?: string | null;
 }
 
-/**
- * Persist one tracked spend. The legacy REAL `amount` column is filled in too
- * so readers that predate migration 006 (e.g. {@link reserveSpendingRecord})
- * still see it; `stroops` is the authoritative value.
- */
 export function saveTrackedSpendingRecord(
   record: TrackedSpendingRecord & { assetKey: string }
 ): void {
-  getDb()
-    .prepare(
-      `INSERT INTO spending_records (amount, timestamp, reservation_id, asset_key, stroops)
-       VALUES (?, ?, ?, ?, ?)`
-    )
-    .run(
-      Number(record.stroops) / 10_000_000,
-      record.timestamp,
-      record.id,
-      record.assetKey,
-      record.stroops.toString()
-    );
+  sqlite.saveTrackedSpendingRecord(record);
 }
 
-/** Tracked spends at or after `sinceMs`, oldest first — legacy rows included. */
 export function getSpendingRecordsSince(sinceMs: number): TrackedSpendingRecord[] {
-  const rows = getDb()
-    .prepare(
-      `SELECT id, amount, timestamp, reservation_id, asset_key, stroops
-       FROM spending_records WHERE timestamp >= ? ORDER BY timestamp ASC, id ASC`
-    )
-    .all(sinceMs) as Array<{
-    id: number;
-    amount: number;
-    timestamp: number;
-    reservation_id: string | null;
-    asset_key: string | null;
-    stroops: string | null;
-  }>;
-  return rows.map((r) => {
-    let stroops: bigint;
-    if (r.stroops !== null) {
-      stroops = BigInt(r.stroops);
-    } else {
-      // Legacy row: only the REAL column exists. 7 fixed decimals recovers the
-      // stroop value exactly for any amount a double can hold to that precision.
-      const [whole = '0', fraction = ''] = r.amount.toFixed(7).split('.');
-      stroops = BigInt(whole) * 10_000_000n + BigInt(fraction);
-    }
-    return {
-      id: r.reservation_id ?? `legacy-${r.id}`,
-      assetKey: r.asset_key,
-      stroops,
-      timestamp: r.timestamp,
-    };
-  });
+  return sqlite.getSpendingRecordsSince(sinceMs);
 }
 
-/** Remove the row written for a reservation (#731). A missing row is a no-op. */
 export function deleteTrackedSpendingRecord(reservationId: string): void {
-  const legacy = /^legacy-(\d+)$/.exec(reservationId);
-  if (legacy) {
-    deleteSpendingRecord(Number(legacy[1]));
-    return;
-  }
-  getDb().prepare(`DELETE FROM spending_records WHERE reservation_id = ?`).run(reservationId);
+  sqlite.deleteTrackedSpendingRecord(reservationId);
 }
 
-/** Persist a single agent-state value, replacing any previous one. */
+// ─── Key-value agent state ───────────────────────────────────────────────────
+
 export function saveAgentState(key: string, value: string): void {
-  getDb()
-    .prepare(
-      `INSERT INTO agent_state (key, value) VALUES (@key, @value)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value`
-    )
-    .run({ key, value });
+  sqlite.saveAgentState(key, value);
 }
 
-/** Read a persisted agent-state value, or undefined when it was never set. */
 export function loadAgentState(key: string): string | undefined {
-  const row = getDb().prepare(`SELECT value FROM agent_state WHERE key = ?`).get(key) as
-    { value: string } | undefined;
-  return row?.value;
+  return sqlite.loadAgentState(key);
+}
+
+/**
+ * Every agent-state entry whose key starts with `prefix`. Used by the MPP
+ * session sweeper to find channels without knowing their ids up front.
+ */
+export function listAgentStateByPrefix(prefix: string): Array<{ key: string; value: string }> {
+  return sqlite.listAgentStateByPrefix(prefix);
 }
 
 // ─── Pending approvals (#736) ─────────────────────────────────────────────────
 
 export type ApprovalStatus = 'pending_approval' | 'approved' | 'denied' | 'expired';
 
-/** A value-moving task held until an operator approves or denies it. */
 export interface PendingApproval {
   id: string;
   taskType: string;
@@ -443,6 +278,9 @@ export interface PendingApproval {
   createdAt: number;
   expiresAt: number;
   decidedAt: number | null;
+  /** Name of the approver who made the final decision (#954), or "admin" when
+   * decided with the shared ADMIN_API_TOKEN. Null until decided. */
+  decidedBy: string | null;
 }
 
 export interface ApprovalAuditRow {
@@ -451,95 +289,372 @@ export interface ApprovalAuditRow {
   ts: number;
 }
 
-type ApprovalRow = Omit<PendingApproval, 'payload'> & { payload: string };
-
-function toPendingApproval(row: ApprovalRow): PendingApproval {
-  return { ...row, payload: JSON.parse(row.payload) };
-}
-
-/** Persist a newly held task in the `pending_approval` state. */
-export function savePendingApproval(approval: Omit<PendingApproval, 'status' | 'decidedAt'>): void {
-  getDb()
-    .prepare(
-      `INSERT INTO pending_approvals
-         (id, taskType, payload, amount, correlationId, status, createdAt, expiresAt, decidedAt)
-       VALUES
-         (@id, @taskType, @payload, @amount, @correlationId, 'pending_approval', @createdAt,
-          @expiresAt, NULL)`
-    )
-    .run({ ...approval, payload: JSON.stringify(approval.payload ?? null) });
+export function savePendingApproval(
+  approval: Omit<PendingApproval, 'status' | 'decidedAt' | 'decidedBy'>
+): void {
+  sqlite.savePendingApproval(approval);
 }
 
 export function getPendingApproval(id: string): PendingApproval | undefined {
-  const row = getDb().prepare(`SELECT * FROM pending_approvals WHERE id = ?`).get(id) as
-    ApprovalRow | undefined;
-  return row ? toPendingApproval(row) : undefined;
+  return sqlite.getPendingApproval(id);
 }
 
-/** Approvals still waiting for a decision, oldest first. */
 export function listPendingApprovals(): PendingApproval[] {
-  const rows = getDb()
-    .prepare(
-      `SELECT * FROM pending_approvals WHERE status = 'pending_approval' ORDER BY createdAt ASC`
-    )
-    .all() as ApprovalRow[];
-  return rows.map(toPendingApproval);
+  return sqlite.listPendingApprovals();
 }
 
-/**
- * Move a pending, unexpired approval to `approved` or `denied` and record the
- * decision in the audit log. The status check is part of the UPDATE, so of two
- * concurrent decisions only one can win.
- *
- * @returns true when this call made the decision, false when the approval was
- *   unknown, already decided or expired.
- */
 export function decideApproval(
   id: string,
   decision: 'approved' | 'denied',
-  now: number = Date.now()
+  now: number = Date.now(),
+  decidedBy: string | null = null
 ): boolean {
-  const db = getDb();
-  const decide = db.transaction((): boolean => {
-    const info = db
-      .prepare(
-        `UPDATE pending_approvals SET status = ?, decidedAt = ?
-         WHERE id = ? AND status = 'pending_approval' AND expiresAt > ?`
-      )
-      .run(decision, now, id, now);
-    if (info.changes !== 1) return false;
-    db.prepare(`INSERT INTO approval_audit_log (approvalId, decision, ts) VALUES (?, ?, ?)`).run(
-      id,
-      decision,
-      now
-    );
-    return true;
-  });
-  return decide();
+  return sqlite.decideApproval(id, decision, now, decidedBy);
 }
 
 /**
- * Mark every pending approval past its deadline as `expired`, recording each in
- * the audit log.
- *
- * @returns the ids that expired in this call.
+ * Record a distinct approver's "approve" vote for a held task (#954).
+ * @returns the number of distinct approvers who have voted so far.
  */
+export function recordApprovalVote(id: string, approver: string, now: number = Date.now()): number {
+  return sqlite.recordApprovalVote(id, approver, now);
+}
+
+/** Names of every approver who has voted "approve" on a held task so far. */
+export function getApprovalVotes(id: string): string[] {
+  return sqlite.getApprovalVotes(id);
+}
+
+/** Drop approvals decided or expired before `beforeMs` (#963). */
+export function pruneDecidedApprovals(beforeMs: number): number {
+  return sqlite.pruneDecidedApprovals(beforeMs);
+}
+
 export function expirePendingApprovals(now: number = Date.now()): string[] {
-  const db = getDb();
+  return sqlite.expirePendingApprovals(now);
+}
+
+export function getApprovalAuditLog(): ApprovalAuditRow[] {
+  return sqlite.getApprovalAuditLog();
+}
+
+// ─── Payment idempotency keys ─────────────────────────────────────────────────
+
+/**
+ * How long an in_progress claim holds a key. If the worker crashes mid-flight
+ * the claim expires after this window and the key can be claimed again, so a
+ * crash can never permanently brick a key (#951).
+ */
+export const IDEMPOTENCY_IN_PROGRESS_TTL_MS = 5 * 60 * 1000;
+
+export type IdempotencyClaim =
+  | { status: 'claimed' }
+  | { status: 'in_progress' }
+  | { status: 'conflict' }
+  | { status: 'cached'; result: AgentResult };
+
+/** Atomically claim an idempotency key before executing (#951). */
+export function claimIdempotencyKey(
+  key: string,
+  taskType: string,
+  payload: unknown,
+  inProgressTtlMs: number = IDEMPOTENCY_IN_PROGRESS_TTL_MS
+): IdempotencyClaim {
+  return sqlite.claimIdempotencyKey(key, taskType, payload, inProgressTtlMs);
+}
+
+/** Release an in_progress claim without caching a result (#950). */
+export function releaseIdempotencyKey(key: string): void {
+  sqlite.releaseIdempotencyKey(key);
+}
+
+export function getIdempotencyResult(
+  key: string,
+  payload: unknown
+): AgentResult | { conflict: true } | null {
+  return sqlite.getIdempotencyResult(key, payload);
+}
+
+export function saveIdempotencyResult(
+  key: string,
+  taskType: string,
+  payload: unknown,
+  result: AgentResult
+): void {
+  sqlite.saveIdempotencyResult(key, taskType, payload, result);
+}
+
+export function pruneIdempotencyKeys(): number {
+  return sqlite.pruneIdempotencyKeys();
+}
+
+// ─── X402 rate limiter records ───────────────────────────────────────────────
+
+export function saveX402RateRecord(timestamp: number): void {
+  sqlite.saveX402RateRecord(timestamp);
+}
+
+export function loadX402RateRecords(sinceMs: number): number[] {
+  return sqlite.loadX402RateRecords(sinceMs);
+}
+
+export function pruneX402RateRecords(cutoffMs: number): void {
+  sqlite.pruneX402RateRecords(cutoffMs);
+}
+
+export function clearX402RateRecords(): void {
+  sqlite.clearX402RateRecords();
+}
+
+// ─── Signed payment receipts (#1147) ─────────────────────────────────────────
+
+export function saveReceipt(signed: SignedPaymentReceipt): void {
+  sqlite.saveReceipt(signed);
+}
+
+export function getReceipt(id: string): SignedPaymentReceipt | undefined {
+  return sqlite.getReceipt(id);
+}
+
+export function getReceiptByTxHash(txHash: string): SignedPaymentReceipt | undefined {
+  return sqlite.getReceiptByTxHash(txHash);
+}
+
+export function listReceipts(limit = 50, offset = 0): SignedPaymentReceipt[] {
+  return sqlite.listReceipts(limit, offset);
+}
+
+// ─── Accounting export (#1148) ───────────────────────────────────────────────
+
+export interface SpendingExportFilter {
+  from?: string;
+  to?: string;
+  category?: string;
+  agentId?: string;
+}
+
+export interface SpendingExportRow {
+  date: string;
+  asset: string;
+  amount: string;
+  fiatValue: string;
+  destination: string;
+  memo: string;
+  taskType: string;
+  category: string;
+  txHash: string;
+  approvalId: string;
+}
+
+export function getSpendingExportRows(
+  filter: SpendingExportFilter = {},
+  db?: Database.Database
+): SpendingExportRow[] {
+  return sqlite.getSpendingExportRows(filter, db);
+}
+
+const SPENDING_CSV_HEADERS = [
+  'date',
+  'asset',
+  'amount',
+  'fiat_value',
+  'destination',
+  'memo',
+  'task_type',
+  'category',
+  'tx_hash',
+  'approval_id',
+] as const;
+
+function escapeCsvCell(value: string): string {
+  if (/[",\r\n]/.test(value)) {
+    return `"${value.replace(/"/g, '""')}"`;
+  }
+  return value;
+}
+
+/** Format spending export rows as an RFC 4180 CSV (QuickBooks/Xero friendly). */
+export function formatSpendingCsv(rows: SpendingExportRow[]): string {
+  const lines: string[] = [SPENDING_CSV_HEADERS.join(',')];
+  for (const row of rows) {
+    lines.push(
+      [
+        row.date,
+        row.asset,
+        row.amount,
+        row.fiatValue,
+        row.destination,
+        row.memo,
+        row.taskType,
+        row.category,
+        row.txHash,
+        row.approvalId,
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+// ─── Test hook ────────────────────────────────────────────────────────────────
+
+export function _setDb(db: Database.Database | null): void {
+  sqlite._setDb(db);
+}
+
+// ─── Plan persistence (issue #908) ───────────────────────────────────────────
+
+export type PlanStatus = 'pending' | 'confirmed' | 'cancelled' | 'expired' | 'executed';
+
+export type PlanAuditEvent =
+  | 'created'
+  | 'confirmed'
+  | 'cancelled'
+  | 'expired'
+  | 'executed'
+  | 'execute_failed';
+
+export interface PersistedPlan {
+  id: string;
+  /** SHA-256 hex of JSON.stringify(tasks). */
+  hash: string;
+  /** Raw JSON string of the tasks array. */
+  tasks: string;
+  /** Human-readable summary. */
+  preview: string;
+  status: PlanStatus;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface PlanAuditRow {
+  id: number;
+  planId: string;
+  event: PlanAuditEvent;
+  ts: string;
+  detail: string | null;
+}
+
+/** Compute the canonical hash for a tasks array. */
+export function computePlanHash(tasks: unknown): string {
+  return createHash('sha256').update(JSON.stringify(tasks)).digest('hex');
+}
+
+/** Persist a newly created plan in `pending` status and write a `created` audit row. */
+export function savePlan(plan: Omit<PersistedPlan, 'status'>): PersistedPlan {
+  const db = sqlite.getDb();
+  const persist = db.transaction((): PersistedPlan => {
+    db.prepare(
+      `INSERT INTO plans (id, hash, tasks, preview, status, createdAt, expiresAt)
+       VALUES (@id, @hash, @tasks, @preview, 'pending', @createdAt, @expiresAt)`
+    ).run(plan);
+    db.prepare(
+      `INSERT INTO plan_audit_log (planId, event, ts, detail) VALUES (?, 'created', ?, NULL)`
+    ).run(plan.id, new Date().toISOString());
+    return { ...plan, status: 'pending' };
+  });
+  return persist();
+}
+
+/** Load a single plan by id. Returns undefined when not found. */
+export function getPlan(id: string): PersistedPlan | undefined {
+  return sqlite.getDb()
+    .prepare(`SELECT id, hash, tasks, preview, status, createdAt, expiresAt FROM plans WHERE id = ?`)
+    .get(id) as PersistedPlan | undefined;
+}
+
+/**
+ * Atomically confirm a pending, unexpired plan.
+ *
+ * Uses a conditional UPDATE so two concurrent confirm calls can never both
+ * succeed.  The plan moves to `confirmed`; callers should then immediately
+ * execute it and call `markPlanExecuted` or `markPlanExecuteFailed`.
+ *
+ * @returns true when this call made the transition, false otherwise.
+ */
+export function confirmPlan(id: string, now: string = new Date().toISOString()): boolean {
+  const db = sqlite.getDb();
+  const confirm = db.transaction((): boolean => {
+    const info = db
+      .prepare(
+        `UPDATE plans SET status = 'confirmed'
+         WHERE id = ? AND status = 'pending' AND expiresAt > ?`
+      )
+      .run(id, now);
+    if (info.changes !== 1) return false;
+    db.prepare(
+      `INSERT INTO plan_audit_log (planId, event, ts, detail) VALUES (?, 'confirmed', ?, NULL)`
+    ).run(id, now);
+    return true;
+  });
+  return confirm();
+}
+
+/**
+ * Atomically cancel a pending plan.
+ *
+ * @returns true when this call made the transition, false otherwise.
+ */
+export function cancelPlan(id: string, now: string = new Date().toISOString()): boolean {
+  const db = sqlite.getDb();
+  const cancel = db.transaction((): boolean => {
+    const info = db
+      .prepare(`UPDATE plans SET status = 'cancelled' WHERE id = ? AND status = 'pending'`)
+      .run(id);
+    if (info.changes !== 1) return false;
+    db.prepare(
+      `INSERT INTO plan_audit_log (planId, event, ts, detail) VALUES (?, 'cancelled', ?, NULL)`
+    ).run(id, now);
+    return true;
+  });
+  return cancel();
+}
+
+/**
+ * Mark a confirmed plan as executed.
+ * @param detail - Optional JSON-serialisable detail (e.g. tx hashes).
+ */
+export function markPlanExecuted(id: string, detail?: unknown): void {
+  const db = sqlite.getDb();
+  const ts = new Date().toISOString();
+  db.transaction(() => {
+    db.prepare(`UPDATE plans SET status = 'executed' WHERE id = ? AND status = 'confirmed'`).run(id);
+    db.prepare(
+      `INSERT INTO plan_audit_log (planId, event, ts, detail) VALUES (?, 'executed', ?, ?)`
+    ).run(id, ts, detail !== undefined ? JSON.stringify(detail) : null);
+  })();
+}
+
+/** Mark a confirmed plan as failed to execute. */
+export function markPlanExecuteFailed(id: string, error: string): void {
+  const db = sqlite.getDb();
+  const ts = new Date().toISOString();
+  db.transaction(() => {
+    // Revert to pending so the operator can retry.
+    db.prepare(`UPDATE plans SET status = 'pending' WHERE id = ? AND status = 'confirmed'`).run(id);
+    db.prepare(
+      `INSERT INTO plan_audit_log (planId, event, ts, detail) VALUES (?, 'execute_failed', ?, ?)`
+    ).run(id, ts, JSON.stringify({ error }));
+  })();
+}
+
+/**
+ * Mark every pending plan past its deadline as `expired`.
+ * @returns ids that were expired in this call.
+ */
+export function expireOldPlans(now: string = new Date().toISOString()): string[] {
+  const db = sqlite.getDb();
   const expire = db.transaction((): string[] => {
     const rows = db
-      .prepare(
-        `SELECT id FROM pending_approvals WHERE status = 'pending_approval' AND expiresAt <= ?`
-      )
+      .prepare(`SELECT id FROM plans WHERE status = 'pending' AND expiresAt <= ?`)
       .all(now) as Array<{ id: string }>;
-    const update = db.prepare(
-      `UPDATE pending_approvals SET status = 'expired', decidedAt = ? WHERE id = ?`
-    );
+    const update = db.prepare(`UPDATE plans SET status = 'expired' WHERE id = ?`);
     const audit = db.prepare(
-      `INSERT INTO approval_audit_log (approvalId, decision, ts) VALUES (?, 'expired', ?)`
+      `INSERT INTO plan_audit_log (planId, event, ts, detail) VALUES (?, 'expired', ?, NULL)`
     );
     for (const { id } of rows) {
-      update.run(now, id);
+      update.run(id);
       audit.run(id, now);
     }
     return rows.map((r) => r.id);
@@ -547,151 +662,305 @@ export function expirePendingApprovals(now: number = Date.now()): string[] {
   return expire();
 }
 
-/** Every approval decision, oldest first. */
-export function getApprovalAuditLog(): ApprovalAuditRow[] {
-  return getDb()
-    .prepare(`SELECT approvalId, decision, ts FROM approval_audit_log ORDER BY id ASC`)
-    .all() as ApprovalAuditRow[];
-}
-
-/**
- * Compute SHA-256 hash of the payload for idempotency comparison.
- */
-function computePayloadHash(payload: unknown): string {
-  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
-}
-
-/**
- * Result status for idempotency tracking.
- */
-type IdempotencyStatus = 'pending' | 'success' | 'failure';
-
-/**
- * Stored idempotency record.
- */
-interface IdempotencyRecord {
-  key: string;
-  payloadHash: string;
-  taskType: string;
-  status: IdempotencyStatus;
-  result: AgentResult;
-  createdAt: number;
-  expiresAt: number;
-}
-
-/**
- * Check if an idempotency key exists and is valid (not expired).
- * Returns the stored result if the key exists with the same payload hash.
- * Returns { conflict: true } if the key exists but payload differs.
- * Returns null if the key doesn't exist or has expired.
- */
-export function getIdempotencyResult(
-  key: string,
-  payload: unknown
-): AgentResult | { conflict: true } | null {
-  const db = getDb();
-  const row = db
+/** Full audit trail for a plan, oldest first. */
+export function getPlanAuditLog(planId: string): PlanAuditRow[] {
+  return sqlite.getDb()
     .prepare(
-      `SELECT payloadHash, taskType, status, result, expiresAt
-       FROM idempotency_keys WHERE key = ?`
+      `SELECT id, planId, event, ts, detail FROM plan_audit_log WHERE planId = ? ORDER BY id ASC`
     )
-    .get(key) as
-    | {
-        payloadHash: string;
-        taskType: string;
-        status: IdempotencyStatus;
-        result: string;
-        expiresAt: number;
-      }
-    | undefined;
-
-  if (!row) return null;
-
-  // Check if expired
-  if (Date.now() > row.expiresAt) {
-    // Clean up expired key
-    db.prepare(`DELETE FROM idempotency_keys WHERE key = ?`).run(key);
-    return null;
-  }
-
-  // Check payload hash match
-  const payloadHash = computePayloadHash(payload);
-  if (row.payloadHash !== payloadHash) {
-    return { conflict: true };
-  }
-
-  // Return stored result
-  return JSON.parse(row.result) as AgentResult;
+    .all(planId) as PlanAuditRow[];
 }
 
-/**
- * Store an idempotency key with the result.
- * Keys expire after 24 hours.
- */
-export function saveIdempotencyResult(
-  key: string,
-  taskType: string,
-  payload: unknown,
-  result: AgentResult
-): void {
-  const db = getDb();
-  const now = Date.now();
-  const expiresAt = now + 24 * 60 * 60 * 1000; // 24 hours
+// ─── x402 seller payments & refunds (#1152, #1153) ────────────────────────────
 
+export type X402PaymentStatus = 'settled' | 'failed';
+
+export interface X402PaymentRecord {
+  id: string;
+  route: string;
+  method: string;
+  payer: string;
+  payTo: string;
+  amount: string;
+  amountStroops: string;
+  assetCode: string;
+  assetIssuer?: string;
+  network: string;
+  txHash?: string;
+  status: X402PaymentStatus;
+  error?: string;
+  createdAt: string;
+}
+
+export interface X402RefundRecord {
+  id: string;
+  paymentId: string;
+  payer: string;
+  amount: string;
+  amountStroops: string;
+  assetCode: string;
+  assetIssuer?: string;
+  txHash: string;
+  ledger?: number;
+  reason?: string;
+  createdAt: string;
+}
+
+function ensureX402SellerTables(): Database.Database {
+  const db = sqlite.getDb();
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS x402_payments (
+      id TEXT PRIMARY KEY,
+      route TEXT NOT NULL,
+      method TEXT NOT NULL,
+      payer TEXT NOT NULL,
+      payTo TEXT NOT NULL,
+      amount TEXT NOT NULL,
+      amountStroops TEXT NOT NULL,
+      assetCode TEXT NOT NULL,
+      assetIssuer TEXT,
+      network TEXT NOT NULL,
+      txHash TEXT,
+      status TEXT NOT NULL,
+      error TEXT,
+      createdAt TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_x402_payments_created
+      ON x402_payments (createdAt);
+    CREATE INDEX IF NOT EXISTS idx_x402_payments_route
+      ON x402_payments (route);
+    CREATE INDEX IF NOT EXISTS idx_x402_payments_payer
+      ON x402_payments (payer);
+
+    CREATE TABLE IF NOT EXISTS x402_refunds (
+      id TEXT PRIMARY KEY,
+      paymentId TEXT NOT NULL,
+      payer TEXT NOT NULL,
+      amount TEXT NOT NULL,
+      amountStroops TEXT NOT NULL,
+      assetCode TEXT NOT NULL,
+      assetIssuer TEXT,
+      txHash TEXT NOT NULL,
+      ledger INTEGER,
+      reason TEXT,
+      createdAt TEXT NOT NULL,
+      FOREIGN KEY (paymentId) REFERENCES x402_payments(id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_x402_refunds_payment
+      ON x402_refunds (paymentId);
+    CREATE INDEX IF NOT EXISTS idx_x402_refunds_created
+      ON x402_refunds (createdAt);
+  `);
+  return db;
+}
+
+export function saveX402Payment(record: X402PaymentRecord): void {
+  const db = ensureX402SellerTables();
   db.prepare(
-    `INSERT OR REPLACE INTO idempotency_keys
-       (key, payloadHash, taskType, status, result, createdAt, expiresAt)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO x402_payments
+      (id, route, method, payer, payTo, amount, amountStroops, assetCode, assetIssuer, network, txHash, status, error, createdAt)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
-    key,
-    computePayloadHash(payload),
-    taskType,
-    result.success ? 'success' : 'failure',
-    JSON.stringify(result),
-    now,
-    expiresAt
+    record.id,
+    record.route,
+    record.method.toUpperCase(),
+    record.payer,
+    record.payTo,
+    record.amount,
+    record.amountStroops,
+    record.assetCode,
+    record.assetIssuer ?? null,
+    record.network,
+    record.txHash ?? null,
+    record.status,
+    record.error ?? null,
+    record.createdAt
   );
 }
 
-/**
- * Prune expired idempotency keys. Called periodically to clean up old entries.
- */
-export function pruneIdempotencyKeys(): number {
-  const db = getDb();
-  const now = Date.now();
-  const result = db.prepare(`DELETE FROM idempotency_keys WHERE expiresAt < ?`).run(now);
-  return result.changes;
+export function getX402Payment(id: string): X402PaymentRecord | undefined {
+  const db = ensureX402SellerTables();
+  const row = db
+    .prepare(
+      `SELECT id, route, method, payer, payTo, amount, amountStroops, assetCode, assetIssuer, network, txHash, status, error, createdAt
+       FROM x402_payments WHERE id = ?`
+    )
+    .get(id) as
+    | (Omit<X402PaymentRecord, 'assetIssuer' | 'txHash' | 'error'> & {
+        assetIssuer: string | null;
+        txHash: string | null;
+        error: string | null;
+      })
+    | undefined;
+
+  if (!row) return undefined;
+  return {
+    id: row.id,
+    route: row.route,
+    method: row.method,
+    payer: row.payer,
+    payTo: row.payTo,
+    amount: row.amount,
+    amountStroops: row.amountStroops,
+    assetCode: row.assetCode,
+    ...(row.assetIssuer ? { assetIssuer: row.assetIssuer } : {}),
+    network: row.network,
+    ...(row.txHash ? { txHash: row.txHash } : {}),
+    status: row.status,
+    ...(row.error ? { error: row.error } : {}),
+    createdAt: row.createdAt,
+  };
 }
 
-// ─── X402 rate limiter records ───────────────────────────────────────────────
-
-/** Save a timestamp record for an x402 payment. */
-export function saveX402RateRecord(timestamp: number): void {
-  getDb().prepare(`INSERT INTO x402_rate_records (timestamp) VALUES (?)`).run(timestamp);
+export interface ListX402PaymentsFilter {
+  since?: string;
+  until?: string;
+  route?: string;
+  payer?: string;
+  status?: X402PaymentStatus;
 }
 
-/** Load timestamp records at or after `sinceMs`, oldest first. */
-export function loadX402RateRecords(sinceMs: number): number[] {
-  const rows = getDb()
-    .prepare(`SELECT timestamp FROM x402_rate_records WHERE timestamp >= ? ORDER BY timestamp ASC`)
-    .all(sinceMs) as Array<{ timestamp: number }>;
-  return rows.map((r) => r.timestamp);
-}
+export function listX402Payments(filter: ListX402PaymentsFilter = {}): X402PaymentRecord[] {
+  const db = ensureX402SellerTables();
+  const conditions: string[] = [];
+  const params: unknown[] = [];
 
-/** Drop x402 rate records older than the cutoff. */
-export function pruneX402RateRecords(cutoffMs: number): void {
-  getDb().prepare(`DELETE FROM x402_rate_records WHERE timestamp < ?`).run(cutoffMs);
-}
-
-/** Drop all x402 rate records. */
-export function clearX402RateRecords(): void {
-  getDb().prepare(`DELETE FROM x402_rate_records`).run();
-}
-
-/** Replace the underlying DB instance — used in tests to inject an in-memory DB. */
-export function _setDb(db: Database.Database | null): void {
-  _db = db;
-  if (_db) {
-    applySchema(_db);
+  if (filter.since) {
+    conditions.push('createdAt >= ?');
+    params.push(filter.since);
   }
+  if (filter.until) {
+    conditions.push('createdAt <= ?');
+    params.push(filter.until);
+  }
+  if (filter.route) {
+    conditions.push('route = ?');
+    params.push(filter.route);
+  }
+  if (filter.payer) {
+    conditions.push('payer = ?');
+    params.push(filter.payer);
+  }
+  if (filter.status) {
+    conditions.push('status = ?');
+    params.push(filter.status);
+  }
+
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const rows = db
+    .prepare(
+      `SELECT id, route, method, payer, payTo, amount, amountStroops, assetCode, assetIssuer, network, txHash, status, error, createdAt
+       FROM x402_payments ${where}
+       ORDER BY createdAt DESC`
+    )
+    .all(...params) as Array<
+    Omit<X402PaymentRecord, 'assetIssuer' | 'txHash' | 'error'> & {
+      assetIssuer: string | null;
+      txHash: string | null;
+      error: string | null;
+    }
+  >;
+
+  return rows.map((row) => ({
+    id: row.id,
+    route: row.route,
+    method: row.method,
+    payer: row.payer,
+    payTo: row.payTo,
+    amount: row.amount,
+    amountStroops: row.amountStroops,
+    assetCode: row.assetCode,
+    ...(row.assetIssuer ? { assetIssuer: row.assetIssuer } : {}),
+    network: row.network,
+    ...(row.txHash ? { txHash: row.txHash } : {}),
+    status: row.status,
+    ...(row.error ? { error: row.error } : {}),
+    createdAt: row.createdAt,
+  }));
+}
+
+export function saveX402Refund(record: X402RefundRecord): void {
+  const db = ensureX402SellerTables();
+  db.prepare(
+    `INSERT INTO x402_refunds
+      (id, paymentId, payer, amount, amountStroops, assetCode, assetIssuer, txHash, ledger, reason, createdAt)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    record.id,
+    record.paymentId,
+    record.payer,
+    record.amount,
+    record.amountStroops,
+    record.assetCode,
+    record.assetIssuer ?? null,
+    record.txHash,
+    record.ledger ?? null,
+    record.reason ?? null,
+    record.createdAt
+  );
+}
+
+export function getX402RefundsForPayment(paymentId: string): X402RefundRecord[] {
+  return listX402Refunds({ paymentId });
+}
+
+export interface ListX402RefundsFilter {
+  since?: string;
+  until?: string;
+  paymentId?: string;
+}
+
+export function listX402Refunds(filter: ListX402RefundsFilter = {}): X402RefundRecord[] {
+  const db = ensureX402SellerTables();
+  const conditions: string[] = [];
+  const params: unknown[] = [];
+
+  if (filter.since) {
+    conditions.push('createdAt >= ?');
+    params.push(filter.since);
+  }
+  if (filter.until) {
+    conditions.push('createdAt <= ?');
+    params.push(filter.until);
+  }
+  if (filter.paymentId) {
+    conditions.push('paymentId = ?');
+    params.push(filter.paymentId);
+  }
+
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const rows = db
+    .prepare(
+      `SELECT id, paymentId, payer, amount, amountStroops, assetCode, assetIssuer, txHash, ledger, reason, createdAt
+       FROM x402_refunds ${where}
+       ORDER BY createdAt DESC`
+    )
+    .all(...params) as Array<
+    Omit<X402RefundRecord, 'assetIssuer' | 'ledger' | 'reason'> & {
+      assetIssuer: string | null;
+      ledger: number | null;
+      reason: string | null;
+    }
+  >;
+
+  return rows.map((row) => ({
+    id: row.id,
+    paymentId: row.paymentId,
+    payer: row.payer,
+    amount: row.amount,
+    amountStroops: row.amountStroops,
+    assetCode: row.assetCode,
+    ...(row.assetIssuer ? { assetIssuer: row.assetIssuer } : {}),
+    txHash: row.txHash,
+    ...(row.ledger !== null ? { ledger: row.ledger } : {}),
+    ...(row.reason ? { reason: row.reason } : {}),
+    createdAt: row.createdAt,
+  }));
+}
+
+export function getTotalRefundedStroops(paymentId: string): bigint {
+  const refunds = getX402RefundsForPayment(paymentId);
+  return refunds.reduce((sum, r) => sum + BigInt(r.amountStroops), 0n);
 }

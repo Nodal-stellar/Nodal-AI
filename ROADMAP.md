@@ -6,6 +6,12 @@ To view all active milestones and track issue progress directly on GitHub, visit
 
 ---
 
+## Milestones and board
+
+Issues are triaged into [milestones](https://github.com/Nodal-stellar/Nodal-AI/milestones): **v1.1** (current sprint work), **v1.2** (Next Up) and **v2.0** (Future). Maintainers: the setup steps are in [`.github/PROJECT_SETUP.md`](./.github/PROJECT_SETUP.md).
+
+---
+
 ## Current Sprint
 
 *Milestone:* [Sprint 1: Core Primitives, DX & Test Reliability](https://github.com/Nodal-stellar/Nodal-AI/milestones)  
@@ -16,6 +22,7 @@ The current sprint focuses on five core themes from our issue backlog:
 ### 1. Developer Experience (DX) & Documentation
 *Target Date:* Q3 2026
 - Add public roadmap and contribution documentation to align community contributors ([#485](https://github.com/Nodal-stellar/Nodal-AI/issues/485))
+- Mark `nano_payment` as experimental in README and docs ([#979](https://github.com/Nodal-stellar/Nodal-AI/issues/979))
 - Establish pull request templates with security and test coverage checklists ([#483](https://github.com/Nodal-stellar/Nodal-AI/issues/483))
 - Configure automated pre-commit type checking and formatting hooks ([#475](https://github.com/Nodal-stellar/Nodal-AI/issues/475))
 - Provide test-only Docker profiles and devcontainer configurations ([#481](https://github.com/Nodal-stellar/Nodal-AI/issues/481))

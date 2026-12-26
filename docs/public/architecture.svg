@@ -1,0 +1,305 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Nodal AI — Interactive Architecture Diagram
+  Source file: docs/public/architecture.svg
+
+  Renders on GitHub (light theme) and on the docs site (dark/light aware via CSS).
+  Each box is a hyperlink to the relevant guide or source file.
+
+  Colour tokens:
+    --bg-node   : node fill
+    --bg-net    : network-layer fill
+    --stroke    : border colour
+    --text      : label colour
+    --arrow     : connector colour
+    --accent    : highlight / policy layer
+-->
+<svg
+  viewBox="0 0 920 640"
+  xmlns="http://www.w3.org/2000/svg"
+  xmlns:xlink="http://www.w3.org/1999/xlink"
+  role="img"
+  aria-label="Nodal AI request-flow architecture diagram showing how an LLM tool call flows through the policy and spending-limit layer, the PayFiAgent orchestrator, individual tools, the signer, and finally Stellar / Soroban / x402 on-chain."
+  font-family="'Segoe UI', system-ui, -apple-system, sans-serif"
+  font-size="13"
+>
+  <title>Nodal AI — Request Flow Architecture</title>
+  <desc>
+    Interactive diagram: LLM / MCP trigger → Policy &amp; Limits →
+    PayFiAgent Orchestrator → Tools (StellarPayment, SorobanInvoke, X402Payment, …) →
+    Signer (Keypair) → Stellar Network / Soroban RPC / x402 protocol.
+    Click any box to open the relevant documentation or source file.
+  </desc>
+
+  <!-- ── Stylesheet ──────────────────────────────────────────────────────── -->
+  <style>
+    /* Light-mode defaults (also used when SVG is rendered on GitHub) */
+    :root {
+      --bg-page   : #f8fafc;
+      --bg-node   : #ffffff;
+      --bg-layer  : #f1f5f9;
+      --bg-policy : #fef9ec;
+      --bg-net    : #f0fdf4;
+      --stroke    : #94a3b8;
+      --stroke-em : #6366f1;
+      --text      : #1e293b;
+      --text-sub  : #64748b;
+      --arrow     : #64748b;
+      --accent    : #f59e0b;
+      --link      : #4f46e5;
+    }
+
+    /* Dark-mode overrides — applied by the docs site via prefers-color-scheme */
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg-page   : #0f172a;
+        --bg-node   : #1e293b;
+        --bg-layer  : #1e293b;
+        --bg-policy : #292524;
+        --bg-net    : #14532d;
+        --stroke    : #475569;
+        --stroke-em : #818cf8;
+        --text      : #f1f5f9;
+        --text-sub  : #94a3b8;
+        --arrow     : #94a3b8;
+        --accent    : #fbbf24;
+        --link      : #818cf8;
+      }
+    }
+
+    svg            { background: var(--bg-page); }
+    .layer-bg      { fill: var(--bg-layer); stroke: var(--stroke); stroke-width: 1; rx: 12; }
+    .policy-bg     { fill: var(--bg-policy); stroke: var(--accent); stroke-width: 1.5; }
+    .net-bg        { fill: var(--bg-net);    stroke: var(--stroke); stroke-width: 1; }
+    .node          { fill: var(--bg-node);   stroke: var(--stroke); stroke-width: 1.5; }
+    .node-em       { fill: var(--bg-node);   stroke: var(--stroke-em); stroke-width: 2; }
+    .node text     { fill: var(--text); }
+    .node-em text  { fill: var(--text); }
+    .label         { fill: var(--text); font-weight: 600; }
+    .sublabel      { fill: var(--text-sub); font-size: 11px; }
+    .layer-title   { fill: var(--text-sub); font-size: 11px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; }
+    .arrow         { stroke: var(--arrow); stroke-width: 1.5; fill: none; marker-end: url(#arrowhead); }
+    .arrow-em      { stroke: var(--stroke-em); stroke-width: 2; fill: none; marker-end: url(#arrowhead-em); }
+    .arrow-dashed  { stroke: var(--arrow); stroke-width: 1.5; fill: none; stroke-dasharray: 5,3; marker-end: url(#arrowhead); }
+
+    a:focus-visible rect,
+    a:focus-visible ellipse { stroke: var(--link); stroke-width: 3; outline: none; }
+
+    /* Hover highlight */
+    a:hover rect,
+    a:hover ellipse { opacity: .85; cursor: pointer; }
+  </style>
+
+  <!-- ── Markers ────────────────────────────────────────────────────────── -->
+  <defs>
+    <marker id="arrowhead" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <path d="M0,0 L0,6 L8,3 Z" fill="#94a3b8"/>
+    </marker>
+    <marker id="arrowhead-em" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <path d="M0,0 L0,6 L8,3 Z" fill="#818cf8"/>
+    </marker>
+  </defs>
+
+  <!-- ══════════════════════════════════════════════════════════════════════
+       ROW 1 — LLM / MCP trigger layer
+       ══════════════════════════════════════════════════════════════════════ -->
+  <rect class="layer-bg" x="20" y="20" width="880" height="90" rx="12"/>
+  <text class="layer-title" x="40" y="40">LLM / MCP Trigger</text>
+
+  <!-- Claude Desktop / MCP client -->
+  <a xlink:href="https://github.com/Nodal-stellar/Nodal-AI#mcp-server" target="_blank">
+    <rect class="node-em" x="60"  y="50" width="170" height="46" rx="8"/>
+    <text class="label"   x="145" y="68" text-anchor="middle">Claude Desktop</text>
+    <text class="sublabel" x="145" y="84" text-anchor="middle">/ MCP Client</text>
+  </a>
+
+  <!-- OpenAI Agents SDK -->
+  <a xlink:href="https://github.com/Nodal-stellar/Nodal-AI#mcp-server" target="_blank">
+    <rect class="node" x="260" y="50" width="170" height="46" rx="8"/>
+    <text class="label"   x="345" y="68" text-anchor="middle">OpenAI Agents SDK</text>
+    <text class="sublabel" x="345" y="84" text-anchor="middle">/ Any MCP Client</text>
+  </a>
+
+  <!-- Custom Trigger -->
+  <a xlink:href="https://github.com/Nodal-stellar/Nodal-AI/blob/main/backend/agent.ts" target="_blank">
+    <rect class="node" x="460" y="50" width="170" height="46" rx="8"/>
+    <text class="label"   x="545" y="68" text-anchor="middle">Custom Trigger</text>
+    <text class="sublabel" x="545" y="84" text-anchor="middle">agent.run(task)</text>
+  </a>
+
+  <!-- Webhook / event -->
+  <a xlink:href="https://github.com/Nodal-stellar/Nodal-AI/blob/main/backend/webhook.ts" target="_blank">
+    <rect class="node" x="660" y="50" width="170" height="46" rx="8"/>
+    <text class="label"   x="745" y="68" text-anchor="middle">Webhook / Event</text>
+    <text class="sublabel" x="745" y="84" text-anchor="middle">backend/webhook.ts</text>
+  </a>
+
+  <!-- ── Arrows: triggers → policy ──────────────────────────────────────── -->
+  <line class="arrow" x1="145" y1="96" x2="145" y2="140"/>
+  <line class="arrow" x1="345" y1="96" x2="300" y2="140"/>
+  <line class="arrow" x1="545" y1="96" x2="460" y2="140"/>
+  <line class="arrow" x1="745" y1="96" x2="620" y2="140"/>
+
+  <!-- ══════════════════════════════════════════════════════════════════════
+       ROW 2 — Policy & Limits layer
+       ══════════════════════════════════════════════════════════════════════ -->
+  <rect class="policy-bg" x="20" y="130" width="880" height="90" rx="12"/>
+  <text class="layer-title" x="40" y="150" fill="#b45309">Policy &amp; Limits</text>
+
+  <!-- Spending Limit -->
+  <a xlink:href="https://github.com/Nodal-stellar/Nodal-AI/blob/main/backend/spending_tracker.ts" target="_blank">
+    <rect class="node" x="60"  y="158" width="190" height="46" rx="8" stroke="#f59e0b"/>
+    <text class="label"    x="155" y="176" text-anchor="middle">Spending Limit</text>
+    <text class="sublabel" x="155" y="192" text-anchor="middle">spending_tracker.ts</text>
+  </a>
+
+  <!-- Approval Gate -->
+  <a xlink:href="https://github.com/Nodal-stellar/Nodal-AI/blob/main/backend/approval_store.ts" target="_blank">
+    <rect class="node" x="280" y="158" width="190" height="46" rx="8" stroke="#f59e0b"/>
+    <text class="label"    x="375" y="176" text-anchor="middle">Approval Gate</text>
+    <text class="sublabel" x="375" y="192" text-anchor="middle">approval_store.ts</text>
+  </a>
+
+  <!-- Nonce Replay Guard -->
+  <a xlink:href="https://github.com/Nodal-stellar/Nodal-AI/blob/main/backend/nonce_store.ts" target="_blank">
+    <rect class="node" x="500" y="158" width="190" height="46" rx="8" stroke="#f59e0b"/>
+    <text class="label"    x="595" y="176" text-anchor="middle">Nonce Replay Guard</text>
+    <text class="sublabel" x="595" y="192" text-anchor="middle">nonce_store.ts</text>
+  </a>
+
+  <!-- Config / Env -->
+  <a xlink:href="https://github.com/Nodal-stellar/Nodal-AI/blob/main/backend/config.ts" target="_blank">
+    <rect class="node" x="720" y="158" width="160" height="46" rx="8" stroke="#f59e0b"/>
+    <text class="label"    x="800" y="176" text-anchor="middle">Config / Env</text>
+    <text class="sublabel" x="800" y="192" text-anchor="middle">config.ts</text>
+  </a>
+
+  <!-- ── Arrow: policy → orchestrator ───────────────────────────────────── -->
+  <line class="arrow-em" x1="460" y1="220" x2="460" y2="258"/>
+
+  <!-- ══════════════════════════════════════════════════════════════════════
+       ROW 3 — PayFiAgent Orchestrator
+       ══════════════════════════════════════════════════════════════════════ -->
+  <a xlink:href="https://github.com/Nodal-stellar/Nodal-AI/blob/main/backend/agent.ts" target="_blank">
+    <rect class="node-em" x="200" y="258" width="520" height="52" rx="10"/>
+    <text class="label"    x="460" y="279" text-anchor="middle" font-size="15">PayFiAgent Orchestrator</text>
+    <text class="sublabel" x="460" y="298" text-anchor="middle">backend/agent.ts · run(task) · runSequence(tasks) · executeApproved(id)</text>
+  </a>
+
+  <!-- ── Arrows: orchestrator → tools ───────────────────────────────────── -->
+  <line class="arrow" x1="295" y1="310" x2="195" y2="358"/>
+  <line class="arrow" x1="380" y1="310" x2="340" y2="358"/>
+  <line class="arrow" x1="460" y1="310" x2="460" y2="358"/>
+  <line class="arrow" x1="545" y1="310" x2="580" y2="358"/>
+  <line class="arrow" x1="635" y1="310" x2="720" y2="358"/>
+
+  <!-- ══════════════════════════════════════════════════════════════════════
+       ROW 4 — Tools layer
+       ══════════════════════════════════════════════════════════════════════ -->
+  <rect class="layer-bg" x="20" y="348" width="880" height="90" rx="12"/>
+  <text class="layer-title" x="40" y="368">Tools (backend/tools/)</text>
+
+  <!-- StellarPaymentTool -->
+  <a xlink:href="https://github.com/Nodal-stellar/Nodal-AI/blob/main/backend/tools/StellarPaymentTool.ts" target="_blank">
+    <rect class="node" x="40"  y="376" width="130" height="46" rx="8"/>
+    <text class="label"    x="105" y="394" text-anchor="middle" font-size="11">StellarPayment</text>
+    <text class="sublabel" x="105" y="410" text-anchor="middle">stellar_payment</text>
+  </a>
+
+  <!-- SorobanInvokeTool -->
+  <a xlink:href="https://github.com/Nodal-stellar/Nodal-AI/blob/main/backend/tools/SorobanInvokeTool.ts" target="_blank">
+    <rect class="node" x="190" y="376" width="130" height="46" rx="8"/>
+    <text class="label"    x="255" y="394" text-anchor="middle" font-size="11">SorobanInvoke</text>
+    <text class="sublabel" x="255" y="410" text-anchor="middle">soroban_invoke</text>
+  </a>
+
+  <!-- X402PaymentTool -->
+  <a xlink:href="https://github.com/Nodal-stellar/Nodal-AI/blob/main/backend/tools/X402PaymentTool.ts" target="_blank">
+    <rect class="node-em" x="340" y="376" width="130" height="46" rx="8"/>
+    <text class="label"    x="405" y="394" text-anchor="middle" font-size="11">X402Payment</text>
+    <text class="sublabel" x="405" y="410" text-anchor="middle">x402_respond</text>
+  </a>
+
+  <!-- BatchPaymentTool -->
+  <a xlink:href="https://github.com/Nodal-stellar/Nodal-AI/blob/main/backend/tools/BatchPaymentTool.ts" target="_blank">
+    <rect class="node" x="490" y="376" width="130" height="46" rx="8"/>
+    <text class="label"    x="555" y="394" text-anchor="middle" font-size="11">BatchPayment</text>
+    <text class="sublabel" x="555" y="410" text-anchor="middle">batch_payment</text>
+  </a>
+
+  <!-- More tools -->
+  <a xlink:href="https://github.com/Nodal-stellar/Nodal-AI/blob/main/backend/tools/" target="_blank">
+    <rect class="node" x="640" y="376" width="130" height="46" rx="8" stroke-dasharray="5,3"/>
+    <text class="label"    x="705" y="394" text-anchor="middle" font-size="11">+ 9 more tools</text>
+    <text class="sublabel" x="705" y="410" text-anchor="middle">DEX, Path, Escrow…</text>
+  </a>
+
+  <!-- Escrow Contract -->
+  <a xlink:href="https://github.com/Nodal-stellar/Nodal-AI/blob/main/contracts/escrow/src/lib.rs" target="_blank">
+    <rect class="node" x="790" y="376" width="110" height="46" rx="8" fill="#faf5ff" stroke="#a855f7"/>
+    <text class="label"    x="845" y="394" text-anchor="middle" font-size="11" fill="#7c3aed">Escrow</text>
+    <text class="sublabel" x="845" y="410" text-anchor="middle" fill="#a855f7">Soroban Rust</text>
+  </a>
+
+  <!-- ── Arrows: tools → signer ─────────────────────────────────────────── -->
+  <line class="arrow" x1="105" y1="422" x2="310" y2="468"/>
+  <line class="arrow" x1="255" y1="422" x2="360" y2="468"/>
+  <line class="arrow" x1="405" y1="422" x2="430" y2="468"/>
+  <line class="arrow" x1="555" y1="422" x2="500" y2="468"/>
+  <line class="arrow" x1="705" y1="422" x2="560" y2="468"/>
+
+  <!-- ══════════════════════════════════════════════════════════════════════
+       ROW 5 — Signer
+       ══════════════════════════════════════════════════════════════════════ -->
+  <a xlink:href="https://github.com/Nodal-stellar/Nodal-AI/blob/main/backend/config.ts#agentKeypair" target="_blank">
+    <rect class="node-em" x="250" y="468" width="420" height="46" rx="10"/>
+    <text class="label"    x="460" y="488" text-anchor="middle" font-size="14">🔐 Signer — config.agentKeypair()</text>
+    <text class="sublabel" x="460" y="506" text-anchor="middle">Secret never logged · Keypair in closure · Signs XDR envelope</text>
+  </a>
+
+  <!-- ── Arrows: signer → network ───────────────────────────────────────── -->
+  <line class="arrow" x1="350" y1="514" x2="225" y2="558"/>
+  <line class="arrow" x1="460" y1="514" x2="460" y2="558"/>
+  <line class="arrow" x1="570" y1="514" x2="690" y2="558"/>
+
+  <!-- ══════════════════════════════════════════════════════════════════════
+       ROW 6 — Stellar Network
+       ══════════════════════════════════════════════════════════════════════ -->
+  <rect class="net-bg" x="20" y="548" width="880" height="76" rx="12"/>
+  <text class="layer-title" x="40" y="568">Stellar Network</text>
+
+  <!-- Stellar Horizon -->
+  <a xlink:href="https://developers.stellar.org/api/horizon" target="_blank">
+    <rect class="node" x="60"  y="576" width="200" height="38" rx="8" fill="#ecfdf5" stroke="#10b981"/>
+    <text class="label"    x="160" y="591" text-anchor="middle" fill="#065f46">Stellar Horizon</text>
+    <text class="sublabel" x="160" y="606" text-anchor="middle" fill="#059669">XLM / asset payments</text>
+  </a>
+
+  <!-- Soroban RPC -->
+  <a xlink:href="https://developers.stellar.org/docs/smart-contracts" target="_blank">
+    <rect class="node" x="300" y="576" width="200" height="38" rx="8" fill="#eff6ff" stroke="#3b82f6"/>
+    <text class="label"    x="400" y="591" text-anchor="middle" fill="#1e3a8a">Soroban RPC</text>
+    <text class="sublabel" x="400" y="606" text-anchor="middle" fill="#2563eb">Smart contract invocation</text>
+  </a>
+
+  <!-- x402 Protocol -->
+  <a xlink:href="https://github.com/x402-foundation/x402" target="_blank">
+    <rect class="node" x="540" y="576" width="200" height="38" rx="8" fill="#fdf4ff" stroke="#a855f7"/>
+    <text class="label"    x="640" y="591" text-anchor="middle" fill="#581c87">x402 Protocol</text>
+    <text class="sublabel" x="640" y="606" text-anchor="middle" fill="#7c3aed">Machine-to-machine PayFi</text>
+  </a>
+
+  <!-- RPC Client -->
+  <a xlink:href="https://github.com/Nodal-stellar/Nodal-AI/blob/main/backend/rpc_client.ts" target="_blank">
+    <rect class="node" x="760" y="576" width="140" height="38" rx="8" fill="#fefce8" stroke="#ca8a04"/>
+    <text class="label"    x="830" y="591" text-anchor="middle" fill="#713f12">rpc_client.ts</text>
+    <text class="sublabel" x="830" y="606" text-anchor="middle" fill="#a16207">Circuit breaker · retry</text>
+  </a>
+
+  <!-- ══════════════════════════════════════════════════════════════════════
+       Legend
+       ══════════════════════════════════════════════════════════════════════ -->
+  <text x="20" y="638" class="sublabel" font-size="10">
+    Click any box to open the relevant source file or documentation. Diagram source: docs/public/architecture.svg
+  </text>
+</svg>

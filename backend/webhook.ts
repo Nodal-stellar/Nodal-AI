@@ -14,6 +14,7 @@ import axios from 'axios';
 import { config } from './config';
 import { AgentResult } from './agent';
 import { createLogger } from './utils/logger';
+import { tracedHttpCall } from './utils/http';
 import { handleRateLimitResponse } from './network';
 import { webhookFailuresTotal } from './metrics';
 
@@ -100,6 +101,32 @@ export function isRetryableWebhookError(errOrStatus: unknown): boolean {
 export interface AgentStateEvent {
   event: 'agent.paused' | 'agent.resumed';
   paused: boolean;
+  agentId?: string;
+  reason?: string;
+  timestamp: string;
+}
+
+/** MPP channel lifecycle event delivered through the same webhook as task results. */
+export interface ChannelExpiredEvent {
+  event: 'mpp.channel_expired';
+  channelId: string;
+  participant: string;
+  asset: string;
+  totalAmount: string;
+  openedAt: string;
+  timeoutAt: string;
+  timestamp: string;
+}
+
+/** Seller x402 refund event (#1152) delivered through the same webhook as task results. */
+export interface X402RefundEvent {
+  event: 'x402.refund';
+  refundId: string;
+  paymentId: string;
+  payer: string;
+  amount: string;
+  assetCode: string;
+  txHash: string;
   reason?: string;
   timestamp: string;
 }
@@ -110,10 +137,11 @@ export interface WebhookDispatchOptions {
 }
 
 export async function dispatchWebhook(
-  result: AgentResult | AgentStateEvent,
+  result: AgentResult | AgentStateEvent | ChannelExpiredEvent | X402RefundEvent,
   options?: WebhookDispatchOptions
 ): Promise<void> {
-  if (!config.WEBHOOK_URL) return;
+  const webhookUrl = config.WEBHOOK_URL;
+  if (!webhookUrl) return;
 
   const taskType = 'event' in result ? result.event : result.taskType;
 
@@ -138,7 +166,13 @@ export async function dispatchWebhook(
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const response = await axios.post(config.WEBHOOK_URL, body, { headers });
+      const response = await tracedHttpCall(
+        'POST',
+        webhookUrl,
+        (traceHeaders) =>
+          axios.post(webhookUrl, body, { headers: { ...headers, ...traceHeaders } }),
+        (res) => res?.status
+      );
       const status = response?.status;
       if (status !== undefined && (status < 200 || status >= 300)) {
         const error = Object.assign(new Error(`Webhook responded with status ${status}`), {

@@ -1,0 +1,5 @@
+Nodal agent deployed on {{ .Values.env.STELLAR_NETWORK }}.
+
+  kubectl port-forward svc/{{ include "nodal-agent.fullname" . }} 3000:{{ .Values.service.port }}
+  curl localhost:3000/readyz
+  curl localhost:3000/health

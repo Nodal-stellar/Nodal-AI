@@ -1,0 +1,20 @@
+# Gitpod workspace for Nodal AI. The Rust toolchain and Stellar CLI are installed by
+# .devcontainer/post-create.sh, which Gitpod does not run, so run it once by hand if you
+# need to build the contracts.
+image: gitpod/workspace-node
+
+tasks:
+  - name: Install
+    init: npm install
+    command: echo "Next: cp .env.example .env && npm run setup (testnet keys only)"
+
+ports:
+  - port: 3000
+    onOpen: notify
+
+vscode:
+  extensions:
+    - dbaeumer.vscode-eslint
+    - esbenp.prettier-vscode
+    - rust-lang.rust-analyzer
+    - tamasfe.even-better-toml

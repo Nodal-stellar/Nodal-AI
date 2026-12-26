@@ -14,6 +14,11 @@
  * hash can be looked up on-chain (revealing the amount and both parties), set
  * OTEL_REDACT_TX_HASH=true when traces are exported somewhere public.
  *
+ * Outbound HTTP (#1021): webhook, x402 and anchor requests run through
+ * backend/utils/http.ts, which opens an `HTTP <METHOD> <host>` client span
+ * under the active span and sends its W3C `traceparent` header, so the trace
+ * continues in the facilitator or anchor.
+ *
  * Called once from backend/index.ts at startup.
  */
 
@@ -43,7 +48,7 @@ export const SPAN_ATTR = {
  * must not leak into publicly visible traces.
  */
 export function isTxHashRedacted(): boolean {
-  return process.env.OTEL_REDACT_TX_HASH === 'true';
+  return config.OTEL_REDACT_TX_HASH;
 }
 
 /**
@@ -76,8 +81,7 @@ export function setTxHashAttribute(span: Span, data: unknown): void {
  * are no-ops.
  */
 export function initTelemetry(): void {
-  const otlpEndpoint: string | undefined = (config as unknown as Record<string, unknown>)
-    .OTLP_ENDPOINT as string | undefined;
+  const otlpEndpoint = config.OTLP_ENDPOINT;
   if (!otlpEndpoint) {
     log.info('OTLP_ENDPOINT not configured, skipping OpenTelemetry initialisation');
     return;
