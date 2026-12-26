@@ -118,13 +118,26 @@ export interface ChannelExpiredEvent {
   timestamp: string;
 }
 
+/** Seller x402 refund event (#1152) delivered through the same webhook as task results. */
+export interface X402RefundEvent {
+  event: 'x402.refund';
+  refundId: string;
+  paymentId: string;
+  payer: string;
+  amount: string;
+  assetCode: string;
+  txHash: string;
+  reason?: string;
+  timestamp: string;
+}
+
 export interface WebhookDispatchOptions {
   maxAttempts?: number;
   initialDelayMs?: number;
 }
 
 export async function dispatchWebhook(
-  result: AgentResult | AgentStateEvent | ChannelExpiredEvent,
+  result: AgentResult | AgentStateEvent | ChannelExpiredEvent | X402RefundEvent,
   options?: WebhookDispatchOptions
 ): Promise<void> {
   const webhookUrl = config.WEBHOOK_URL;
